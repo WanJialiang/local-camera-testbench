@@ -12,15 +12,17 @@ public sealed class AdminApiServer : IDisposable
     private readonly Action _requestStop;
     private readonly DateTimeOffset _startedAt = DateTimeOffset.Now;
     private readonly HttpListener _listener = new();
+    private readonly string? _runId;
     private readonly CancellationTokenSource _cts = new();
     private Task? _loopTask;
 
-    public AdminApiServer(int port, CameraManager manager, JsonLogger log, Action requestStop)
+    public AdminApiServer(int port, CameraManager manager, JsonLogger log, Action requestStop, string? runId = null)
     {
         _port = port;
         _manager = manager;
         _log = log;
         _requestStop = requestStop;
+        _runId = runId;
     }
 
     public void Start()
@@ -154,6 +156,8 @@ public sealed class AdminApiServer : IDisposable
     private HostStatus BuildStatus() => new()
     {
         Pid = Environment.ProcessId,
+        RunId = _runId,
+        BuildVersion = Program.BuildVersion,
         AdminPort = _port,
         LogPath = _log.LogPath,
         InterfaceName = _manager.InterfaceName,

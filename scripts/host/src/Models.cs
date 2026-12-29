@@ -109,6 +109,8 @@ public sealed class CameraStatus
 public sealed class HostStatus
 {
     public int Pid { get; set; }
+    public string? RunId { get; set; }
+    public string BuildVersion { get; set; } = "";
     public int AdminPort { get; set; }
     public string LogPath { get; set; } = "";
     public string InterfaceName { get; set; } = "";

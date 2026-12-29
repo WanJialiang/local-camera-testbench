@@ -239,3 +239,7 @@ $dual = Join-Path (Split-Path -Parent (Split-Path -Parent $cam)) 'assets\cam-dua
    发布后需同步更新 Antigravity 与 Codex 两个全局技能目录并核对 SHA-256。
 
 > **离线验证边界**：本测试台仅用于离线协议、逻辑、触发与异常恢复验证，**不能替代现场真机验收**（仍需在现场核对物理千兆/万兆网卡巨帧、带宽、真实硬触发电平和曝光时序）。
+
+## V1.1 实例管理
+
+start 存储实例身份和哈希，status 区分无响应和已停止。正常 stop 优先；仅在可核实实例身份时使用 stop -Force。强制终止可能需要核对该测试实例的别名。

@@ -14,4 +14,9 @@
 - Four acquisition regression tests passed: 100 start/stop, old session isolation, delay cancellation, 60 UDP frames with exact payload, bounded queue, 1000 software sends and independent streams.
 - Candidate WSL smoke: all three SDKs acquired Mono8 and closed successfully.
 - Remaining extended SDK trigger, large-frame stop and resend timing verification.
-- P03: CCP ownership, heartbeat, finite-frame, packet-delay and XML candidate. Initial SDK open regression traced to 536-byte XML read requests; restored native 536-byte data compatibility and all three SDK smoke checks passed. Final address checks, three protocol tests, XML schema and subsequent three SDK smoke checks passed. Remaining extended timing and SDK trigger/monitor regression. P04–P05 pending.
+- P03: CCP ownership, heartbeat, finite-frame, packet-delay and XML candidate. Initial SDK open regression traced to 536-byte XML read requests; restored native 536-byte data compatibility and all three SDK smoke checks passed. Final address checks, three protocol tests, XML schema and subsequent three SDK smoke checks passed. Remaining extended timing and SDK trigger/monitor regression. ## P04 – CLI and deployment
+- Release build, PS5.1 syntax, startup with spaces/Chinese/apostrophe, status, list, normal and repeated stop passed.
+- Explicit XSD passed; absent XSD returned exit code 2.
+- Dedicated paused test host reported Unresponsive and verified force stop terminated it; eth0 retained baseline primary address.
+- Content-addressed deployment avoids replacing running binary. PID reuse and concurrent startup further regression pending.
+- P05 pending.

@@ -50,7 +50,8 @@ param(
     [string]$SerialNumber,
     [string]$ModelName = 'VGC-AreaScan-Sim',
     [ValidateRange(1, 1000)]
-    [int]$Lines = 30
+    [int]$Lines = 30,
+    [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
@@ -59,6 +60,8 @@ $HostBinaryWin = Join-Path $PSScriptRoot 'host/VirtualCameraHost'
 $WslBinDir = '/usr/local/lib/local-camera-testbench'
 $WslBinPath = "$WslBinDir/VirtualCameraHost"
 $BaseUrl = "http://127.0.0.1:$AdminPort"
+$RunRoot = Join-Path $env:LOCALAPPDATA "LocalCameraTestbench/runs"
+$InstanceIndex = Join-Path $RunRoot "port-$AdminPort.json"
 
 function ConvertTo-WslPath {
     param(
@@ -125,6 +128,81 @@ function Test-HostAlive {
     }
 }
 
+function Save-InstanceState {
+    param([object]$State)
+    $runPath = Join-Path $RunRoot $State.runId
+    $target = Join-Path $runPath 'state.json'
+    $json = $State | ConvertTo-Json -Depth 8
+    foreach ($file in @($target, $InstanceIndex)) {
+        $temp = "$file.$([Guid]::NewGuid().ToString('N')).tmp"
+        [IO.File]::WriteAllText($temp, $json, [Text.UTF8Encoding]::new($false))
+        if (Test-Path -LiteralPath $file) { [IO.File]::Replace($temp, $file, [NullString]::Value) }
+        else { [IO.File]::Move($temp, $file) }
+    }
+}
+
+function Get-InstanceState {
+    if (Test-Path -LiteralPath $InstanceIndex -PathType Leaf) {
+        $state = Get-Content -LiteralPath $InstanceIndex -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($state.runId -notmatch "^vcam-$AdminPort-[0-9a-f]{8}$" -or $state.adminPort -ne $AdminPort -or $state.distroName -ne $DistroName) {
+            throw "Invalid instance record for port $AdminPort."
+        }
+        return $state
+    }
+    return $null
+}
+
+function Get-LinuxIdentity {
+    param([int]$LinuxPid, [string]$ExpectedRunId, [string]$ExpectedBinary)
+    if ($LinuxPid -le 1 -or $ExpectedRunId -notmatch '^vcam-[0-9]+-[0-9a-f]{8}$') { return $null }
+    # 检查启动代次、运行标识、可执行路径，避免 PID 复用或误终止其他实例。
+    $procPath = "/proc/$LinuxPid"
+    & wsl.exe -d $DistroName -u root -- test -d $procPath
+    if ($LASTEXITCODE -eq 1) { return 'absent' }
+    if ($LASTEXITCODE -ne 0) { return $null }
+    try {
+        $exe = (& wsl.exe -d $DistroName -u root -- readlink "$procPath/exe") -join ''
+        if ($LASTEXITCODE -ne 0 -or $exe.Trim() -ne $ExpectedBinary) { return $null }
+        $cmdline = (& wsl.exe -d $DistroName -u root -- cat "$procPath/cmdline") -join ''
+        if ($LASTEXITCODE -ne 0 -or ($cmdline -split [char]0) -notcontains $ExpectedRunId) { return $null }
+        $stat = (& wsl.exe -d $DistroName -u root -- cat "$procPath/stat") -join ''
+        if ($LASTEXITCODE -ne 0 -or $stat -notmatch '^\d+ \(.*\) (.*)$') { return $null }
+        $ticks = ($Matches[1] -split '\s+')[19]
+        $boot = (& wsl.exe -d $DistroName -u root -- cat '/proc/sys/kernel/random/boot_id') -join ''
+        if ($LASTEXITCODE -ne 0 -or $ticks -notmatch '^\d+$' -or -not $boot) { return $null }
+        return "$ticks`:$($boot.Trim())"
+    } catch { return $null }
+}
+
+function Send-OwnedSignal {
+    param([object]$State, [ValidateSet('TERM','KILL')][string]$Signal)
+    # 在 Linux 同一调用中再次核对进程身份后发信号。
+    $check = @(
+        'set -eu'
+        'p="$1"; r="$2"; x="$3"; expected="$4"; signal="$5"'
+        '[ "$(readlink "/proc/$p/exe")" = "$x" ]'
+        'tr "\000" "\n" < "/proc/$p/cmdline" | grep -Fx -- "$r" >/dev/null'
+        'ticks=$(cut -d " " -f 22 "/proc/$p/stat")'
+        'boot=$(cat /proc/sys/kernel/random/boot_id)'
+        '[ "$ticks:$boot" = "$expected" ]'
+        'kill "-$signal" "$p"'
+        'exit 0'
+        ''
+    ) -join "`n"
+    # stdin 脚本去除 Windows CR，参数仅通过位置参数传递。
+    $check | & wsl.exe -d $DistroName -u root -- sh -s -- "$($State.linuxHostPid)" $State.runId $State.binaryPath $State.linuxIdentity $Signal
+    if ($LASTEXITCODE -ne 0) { throw "Identity verification or $Signal failed." }
+}
+
+function Test-OwnedInstance {
+    param([object]$State)
+    if (-not $State -or -not $State.linuxHostPid -or -not $State.linuxIdentity -or -not $State.binaryPath) { return 'Unknown' }
+    $identity = Get-LinuxIdentity -LinuxPid $State.linuxHostPid -ExpectedRunId $State.runId -ExpectedBinary $State.binaryPath
+    if ($identity -eq 'absent') { return 'Stopped' }
+    if ($identity -eq $State.linuxIdentity) { return 'Running' }
+    return 'Unknown'
+}
+
 function Write-JsonOut {
     param([object]$Value)
     $Value | ConvertTo-Json -Depth 12
@@ -188,6 +266,15 @@ if ($Action -eq 'setup') {
     exit 0
 }
 
+$operationMutex = $null
+$mutexHeld = $false
+if ($Action -in @('start','stop')) {
+    $operationMutex = New-Object Threading.Mutex($false, "Local\LocalCameraTestbench-$AdminPort")
+    try { $mutexHeld = $operationMutex.WaitOne(5000) }
+    catch [Threading.AbandonedMutexException] { $mutexHeld = $true }
+    if (-not $mutexHeld) { $operationMutex.Dispose(); throw "Another start/stop is active on port $AdminPort." }
+}
+try {
 if ($Action -eq 'start') {
     if (-not (Test-Path -LiteralPath $HostBinaryWin -PathType Leaf)) {
         throw "Missing Linux camera host binary: $HostBinaryWin"
@@ -195,6 +282,11 @@ if ($Action -eq 'start') {
     if (Test-HostAlive) {
         $cur = Invoke-AdminApi -Method GET -Route '/status'
         throw "VirtualCameraHost is already running on admin port $AdminPort (pid=$($cur.pid)). Use status or stop first."
+    }
+
+    $prior = Get-InstanceState
+    if ($prior -and $prior.status -ne 'Stopped' -and (Test-OwnedInstance $prior) -ne 'Stopped') {
+        throw "Previous instance is not confirmed stopped. Use status or stop."
     }
 
     $runId = "vcam-$AdminPort-$([Guid]::NewGuid().ToString('N').Substring(0, 8))"
@@ -280,44 +372,79 @@ if ($Action -eq 'start') {
     $hostBinWsl = ConvertTo-WslPath -InputPath $HostBinaryWin -Kind 'file'
     $cfgFileWsl = ConvertTo-WslPath -InputPath $effectiveCfgWin -Kind 'file'
     $hostSha = (Get-FileHash -LiteralPath $HostBinaryWin -Algorithm SHA256).Hash.ToLowerInvariant()
+    # 内容寻址路径避免替换其他实例正在使用的二进制。
+    $WslBinDir = "$WslBinDir/$hostSha"
+    $WslBinPath = "$WslBinDir/VirtualCameraHost"
+    $state = [pscustomobject][ordered]@{
+        schemaVersion=1; runId=$runId; adminPort=$AdminPort; distroName=$DistroName
+        windowsWslPid=$null; windowsStartedAt=$null; linuxHostPid=$null; linuxIdentity=$null
+        binaryPath=$WslBinPath; binarySha256=$hostSha; buildVersion=$null
+        status='Starting'; startedAt=(Get-Date).ToUniversalTime().ToString('o')
+    }
     # 直接调用 Linux 命令并校验 SHA-256，避免 sh -c 引号注入及等长重编译漏更新
     & wsl.exe -d $DistroName -u root -- mkdir -p $WslBinDir
     if ($LASTEXITCODE -ne 0) {
         throw "Failed to create $WslBinDir in WSL2 $DistroName."
     }
-    $curShaLine = (& wsl.exe -d $DistroName -u root -- sha256sum $WslBinPath 2>$null) -join ''
+    & wsl.exe -d $DistroName -u root -- test -f $WslBinPath
+    $curShaLine = if ($LASTEXITCODE -eq 0) { (& wsl.exe -d $DistroName -u root -- sha256sum $WslBinPath) -join '' } else { '' }
     $curSha = if ($curShaLine -match '^([0-9a-fA-F]{64})\b') { $Matches[1].ToLowerInvariant() } else { '' }
     if ($curSha -ne $hostSha) {
-        & wsl.exe -d $DistroName -u root -- cp $hostBinWsl $WslBinPath
+        if ($curSha) { throw 'Existing content-addressed binary has an unexpected hash.' }
+        $stagePath = "$WslBinDir/VirtualCameraHost.$runId.tmp"
+        & wsl.exe -d $DistroName -u root -- cp $hostBinWsl $stagePath
         if ($LASTEXITCODE -ne 0) {
             throw "Failed to copy VirtualCameraHost into WSL2 $DistroName."
         }
-        & wsl.exe -d $DistroName -u root -- chmod +x $WslBinPath
+        & wsl.exe -d $DistroName -u root -- chmod +x $stagePath
         if ($LASTEXITCODE -ne 0) {
             throw "Failed to chmod VirtualCameraHost in WSL2 $DistroName."
         }
+        & wsl.exe -d $DistroName -u root -- mv -n $stagePath $WslBinPath
+        if ($LASTEXITCODE -ne 0) { throw 'Failed to stage verified host.' }
     }
+
+    $verifiedSha = (& wsl.exe -d $DistroName -u root -- sha256sum $WslBinPath 2>$null) -join ''
+    if ($LASTEXITCODE -ne 0 -or $verifiedSha -notmatch "^$hostSha\b") { throw "Copied host SHA-256 verification failed." }
+    & wsl.exe -d $DistroName -u root -- test -x $WslBinPath
+    if ($LASTEXITCODE -ne 0) { throw "Deployed host is not executable." }
 
     # 用隐藏的 wsl.exe 前台会话承载宿主进程，避免 WSL2 空闲自动关机并保持管理端口常驻
     $stdoutWin = Join-Path $runDir 'stdout.log'
     $stderrWin = Join-Path $runDir 'stderr.log'
-    $wslArgs = @('-d', $DistroName, '-u', 'root', '--', $WslBinPath, 'serve', '--config', $cfgFileWsl, '--log', $logFileWsl, '--admin-port', "$AdminPort")
-    $proc = Start-Process -FilePath 'wsl.exe' -ArgumentList $wslArgs -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdoutWin -RedirectStandardError $stderrWin
+    $wslArgs = @('-d', $DistroName, '-u', 'root', '--', $WslBinPath, 'serve', '--config', $cfgFileWsl, '--log', $logFileWsl, '--admin-port', "$AdminPort", '--run-id', $runId)
+    $quotedArgs = ($wslArgs | ForEach-Object { if ($_ -match "\s") { '"' + $_ + '"' } else { $_ } }) -join ' '
+    Save-InstanceState $state
+    $proc = Start-Process -FilePath 'wsl.exe' -ArgumentList $quotedArgs -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdoutWin -RedirectStandardError $stderrWin
+
+    $state.windowsWslPid = $proc.Id
+    $state.windowsStartedAt = $proc.StartTime.ToUniversalTime().ToString('o')
+    Save-InstanceState $state
 
     $deadline = (Get-Date).AddSeconds(12)
     $ready = $false
     while ((Get-Date) -lt $deadline) {
-        if (Test-HostAlive) { $ready = $true; break }
+        try {
+            $candidateStatus = Invoke-AdminApi -Method GET -Route '/status' -TimeoutSec 2
+            if ($candidateStatus.runId -eq $runId) { $ready = $true; break }
+        } catch {}
         if ($proc.HasExited) { break }
         Start-Sleep -Milliseconds 150
     }
     if (-not $ready) {
         $errDetail = (Get-Content -LiteralPath $stderrWin -Raw -ErrorAction SilentlyContinue) + "`n" + (Get-Content -LiteralPath $stdoutWin -Raw -ErrorAction SilentlyContinue)
-        if (-not $proc.HasExited) { Stop-Process -Id $proc.Id -Force -ErrorAction SilentlyContinue }
+        $state.status = if ($proc.HasExited) { "Stopped" } else { "Unknown" }; Save-InstanceState $state
         throw "VirtualCameraHost failed to start on port $AdminPort. Detail: $($errDetail.Trim())"
     }
 
     $status = Invoke-AdminApi -Method GET -Route '/status'
+    if ($status.runId -ne $runId) { throw "Host identity changed during startup." }
+    $state.linuxHostPid = $status.pid
+    $state.linuxIdentity = Get-LinuxIdentity -LinuxPid $status.pid -ExpectedRunId $runId -ExpectedBinary $WslBinPath
+    if (-not $state.linuxIdentity -or $state.linuxIdentity -eq 'absent') { throw "Linux host identity unavailable." }
+    $state.buildVersion = $status.buildVersion
+    $state.status = 'Running'
+    Save-InstanceState $state
     $status | Add-Member -NotePropertyName 'windowsWslPid' -NotePropertyValue $proc.Id -Force
     $status | Add-Member -NotePropertyName 'windowsLogPath' -NotePropertyValue $logPathWin -Force
     $status | Add-Member -NotePropertyName 'windowsConfigPath' -NotePropertyValue $effectiveCfgWin -Force
@@ -326,7 +453,13 @@ if ($Action -eq 'start') {
 }
 
 if ($Action -eq 'status') {
-    Write-JsonOut (Invoke-AdminApi -Method GET -Route '/status')
+    try { Write-JsonOut (Invoke-AdminApi -Method GET -Route '/status') }
+    catch {
+        $state = Get-InstanceState
+        $identity = Test-OwnedInstance $state
+        $statusName = if ($identity -eq 'Running') { 'Unresponsive' } else { $identity }
+        Write-JsonOut ([ordered]@{ ok=$false; status=$statusName; adminPort=$AdminPort })
+    }
     exit 0
 }
 
@@ -361,7 +494,8 @@ if ($Action -eq 'load') {
 }
 
 if ($Action -eq 'trigger') {
-    $trigTimeout = [Math]::Max(15, [int][Math]::Ceiling(($Count * [Math]::Max($IntervalMs, 100)) / 1000.0) + 15)
+    if ($Count -lt 1 -or $Count -gt 1000 -or $IntervalMs -lt 0) { throw 'Invalid trigger count or interval.' }
+    $trigTimeout = [int][Math]::Min([int]::MaxValue, [Math]::Max(15, [Math]::Ceiling(([double]$Count * [Math]::Max($IntervalMs, 100)) / 1000.0) + 15))
     Write-JsonOut (Invoke-AdminApi -Method POST -Route "/cameras/$Camera/trigger" -Body ([ordered]@{ count = $Count; intervalMs = $IntervalMs }) -TimeoutSec $trigTimeout)
     exit 0
 }
@@ -432,19 +566,46 @@ if ($Action -eq 'log') {
 }
 
 if ($Action -eq 'stop') {
-    if (-not (Test-HostAlive)) {
-        Write-JsonOut ([ordered]@{ ok = $true; alreadyStopped = $true; adminPort = $AdminPort })
-        exit 0
+    $state = Get-InstanceState
+    $reply = $null
+    if (Test-HostAlive) {
+        $live = Invoke-AdminApi -Method GET -Route '/status'
+        if ($state -and $state.status -ne 'Stopped' -and $live.runId -ne $state.runId) { throw "Running host identity differs from the startup record." }
+        $reply = Invoke-AdminApi -Method POST -Route '/stop'
     }
-    $reply = Invoke-AdminApi -Method POST -Route '/stop'
     $deadline = (Get-Date).AddSeconds(6)
     while ((Get-Date) -lt $deadline) {
-        if (-not (Test-HostAlive)) { break }
+        if ($state -and (Test-OwnedInstance $state) -eq 'Stopped') {
+            $state.status = 'Stopped'; Save-InstanceState $state
+            if ($reply) { Write-JsonOut $reply } else { Write-JsonOut @{ok=$true;alreadyStopped=$true;adminPort=$AdminPort} }
+            exit 0
+        }
+        if (-not $state -and $reply -and -not (Test-HostAlive)) { Write-JsonOut $reply; exit 0 }
+        if (-not $reply) { break }
         Start-Sleep -Milliseconds 150
     }
-    if (Test-HostAlive) {
-        throw "VirtualCameraHost on admin port $AdminPort did not exit after /stop."
+    if ($state -and $state.status -eq 'Stopped' -and -not (Test-HostAlive)) {
+        Write-JsonOut @{ok=$true;alreadyStopped=$true;adminPort=$AdminPort}; exit 0
     }
-    Write-JsonOut $reply
+    if (-not $Force) { throw "Host was not confirmed stopped on port $AdminPort. Status is unknown or unresponsive." }
+    if ((Test-OwnedInstance $state) -ne 'Running') { throw 'Cannot verify target instance for force stop.' }
+    # SIGTERM 允许宿主正常收尾；仅在身份再次通过核对后进行定向强制终止。
+    Send-OwnedSignal $state TERM
+    Start-Sleep -Seconds 2
+    $forced = $false
+    if ((Test-OwnedInstance $state) -eq 'Running') {
+        Send-OwnedSignal $state KILL
+        $forced = $true
+    }
+    $deadline = (Get-Date).AddSeconds(4)
+    while ((Get-Date) -lt $deadline -and (Test-OwnedInstance $state) -ne 'Stopped') { Start-Sleep -Milliseconds 100 }
+    if ((Test-OwnedInstance $state) -ne 'Stopped') { throw 'Target exit not confirmed.' }
+    $state | Add-Member -NotePropertyName 'aliasCleanupPending' -NotePropertyValue $forced -Force
+    $state.status = 'Stopped'; Save-InstanceState $state
+    Write-JsonOut @{ok=$true; forced=$forced; adminPort=$AdminPort; aliasCleanupPending=$forced}
     exit 0
+}
+} finally {
+    if ($mutexHeld) { $operationMutex.ReleaseMutex() }
+    if ($operationMutex) { $operationMutex.Dispose() }
 }
