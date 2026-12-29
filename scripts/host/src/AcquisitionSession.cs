@@ -18,12 +18,14 @@ internal sealed class AcquisitionSession : IDisposable
     public Task Worker { get; set; } = Task.CompletedTask;
     public bool Stopping { get; set; }
     public bool Faulted { get; set; }
+    public long TriggerBudget { get; set; }
 
-    public AcquisitionSession(long id, bool freeRunning, uint triggerSource)
+    public AcquisitionSession(long id, bool freeRunning, uint triggerSource, long triggerBudget)
     {
         Id = id;
         FreeRunning = freeRunning;
         TriggerSource = triggerSource;
+        TriggerBudget = triggerBudget;
     }
 
     public void Dispose()

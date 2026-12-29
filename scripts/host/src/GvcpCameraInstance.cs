@@ -456,6 +456,11 @@ public sealed class GvcpCameraInstance : IDisposable
                 SendAck(remote, AckWriteReg, reqId, [], 0x8006);
                 return;
             }
+            if (address == 0x0001001C && value == 1 && _streamer.AcquisitionState == "Stopping")
+            {
+                SendAck(remote, AckWriteReg, reqId, [], 0x8007);
+                return;
+            }
             if (!_regs.ContainsKey(address) && address is not (0x0001001C or 0x00010020 or 0x0001002C))
             {
                 SendAck(remote, AckWriteReg, reqId, [], 0x8003);

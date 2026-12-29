@@ -95,7 +95,13 @@ public sealed class GvspStreamer : IDisposable
             if (_disposed || _session != null) return;
             _faulted = false;
             Interlocked.Increment(ref _streamEpoch);
-            var session = new AcquisitionSession(++_sessionId, TriggerMode == 0, TriggerSource);
+            var budget = AcquisitionMode switch
+            {
+                ProtocolConstants.AcqModeSingleFrame => 1L,
+                ProtocolConstants.AcqModeMultiFrame => AcquisitionFrameCount,
+                _ => long.MaxValue
+            };
+            var session = new AcquisitionSession(++_sessionId, TriggerMode == 0, TriggerSource, budget);
             _session = session;
             session.Worker = Task.Run(() => RunSessionAsync(session));
         }
@@ -127,10 +133,11 @@ public sealed class GvspStreamer : IDisposable
         {
             result = Task.FromResult(false);
             if (_session is not { Stopping: false, FreeRunning: false } session ||
-                session.Id != sessionId || session.TriggerSource != source || _faults.IsDisconnected())
+                session.Id != sessionId || session.TriggerSource != source || session.TriggerBudget == 0 || _faults.IsDisconnected())
                 return false;
             var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             if (!session.Triggers.Writer.TryWrite(completion)) return false;
+            if (session.TriggerBudget != long.MaxValue) session.TriggerBudget--;
             result = completion.Task;
             return true;
         }

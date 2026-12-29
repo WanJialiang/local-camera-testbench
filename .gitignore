@@ -14,3 +14,6 @@ Thumbs.db
 .env.local
 *.pem
 *.key
+
+# Managed agent validation runs
+.agent-tmp/
