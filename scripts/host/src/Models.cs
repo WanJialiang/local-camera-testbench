@@ -91,6 +91,8 @@ public sealed class CameraStatus
     public string TriggerSource { get; set; } = "Software";
     public string AcquisitionMode { get; set; } = "Continuous";
     public bool IsAcquiring { get; set; }
+    public string AcquisitionState { get; set; } = "Idle";
+    public long SessionId { get; set; }
     public bool Locked { get; set; }
     public double ExposureUs { get; set; }
     public int Gain { get; set; }

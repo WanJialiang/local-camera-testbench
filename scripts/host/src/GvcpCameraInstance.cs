@@ -39,6 +39,7 @@ public sealed class GvcpCameraInstance : IDisposable
     private readonly UdpClient _udp;
     private readonly CancellationTokenSource _cts = new();
     private Task? _rxTask;
+    private bool _disposed;
 
     private uint _ccp;
     private IPAddress? _controllerIp;
@@ -151,6 +152,7 @@ public sealed class GvcpCameraInstance : IDisposable
         var prepared = _source.PrepareSource(src);
         lock (_handleLock)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             var canResize = CanChangePayload();
             var (autoW, autoH) = _source.CommitSource(prepared, canResize);
             if (autoW.HasValue && autoH.HasValue)
@@ -176,6 +178,10 @@ public sealed class GvcpCameraInstance : IDisposable
             throw new ArgumentException("Numeric parameters must be finite.");
         lock (_handleLock)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_streamer.IsAcquiring && ((triggerMode != null && (triggerMode == "On" ? 1u : 0u) != _streamer.TriggerMode) ||
+                (triggerSource != null && (triggerSource == "Line0" ? 1u : 0u) != _streamer.TriggerSource)))
+                throw new InvalidOperationException("Trigger mode is locked during acquisition.");
             if (!CanChangePayload() &&
                 ((req.Width.HasValue && ProtocolConstants.AlignWidth(req.Width.Value) != _streamer.Width) ||
                  (req.Height.HasValue && ProtocolConstants.AlignHeight(req.Height.Value) != _streamer.Height) ||
@@ -233,10 +239,13 @@ public sealed class GvcpCameraInstance : IDisposable
     public async Task<int> TriggerAsync(int count, int intervalMs, CancellationToken ct = default)
     {
         var fired = 0;
-        var n = Math.Clamp(count, 1, 1000);
+        if (count is < 1 or > 1000 || intervalMs < 0) throw new ArgumentException("Invalid trigger count or interval.");
+        var sessionId = _streamer.SessionId;
+        var n = count;
         for (int i = 0; i < n && !ct.IsCancellationRequested; i++)
         {
-            if (_streamer.FireHardwareTrigger()) fired++;
+            if (sessionId == 0 || _streamer.SessionId != sessionId) break;
+            if (await _streamer.FireHardwareTriggerAsync(sessionId)) fired++;
             if (i + 1 < n && intervalMs > 0)
             {
                 try { await Task.Delay(intervalMs, ct); }
@@ -251,6 +260,7 @@ public sealed class GvcpCameraInstance : IDisposable
         bool disconnected;
         lock (_handleLock)
         {
+            ObjectDisposedException.ThrowIf(_disposed, this);
             _faults.Apply(req);
             disconnected = _faults.IsDisconnected();
             if (disconnected)
@@ -259,11 +269,12 @@ public sealed class GvcpCameraInstance : IDisposable
                 _controllerIp = null;
                 _regs[0x0001003C] = 0;
                 _streamer.IsLocked = false;
+                _streamer.StopAcquisition(abort: true);
+                _streamer.DestIp = null;
+                _streamer.DestPort = 0;
+                _regs[0x0D00] = 0;
+                _regs[0x0D18] = 0;
             }
-        }
-        if (disconnected)
-        {
-            _streamer.StopAcquisition();
         }
         _log.Warn("FAULT", $"Applied fault={req.Fault} count={req.Count} ms={req.Ms}", _cfg.Id);
     }
@@ -293,6 +304,8 @@ public sealed class GvcpCameraInstance : IDisposable
                     _ => "Continuous"
                 },
                 IsAcquiring = _streamer.IsAcquiring,
+                AcquisitionState = _streamer.AcquisitionState,
+                SessionId = _streamer.SessionId,
                 Locked = _regs.GetValueOrDefault(0x0001003Cu) != 0,
                 ExposureUs = _regs.GetValueOrDefault(0x00010030u),
                 Gain = (int)_regs.GetValueOrDefault(0x00010034u),
@@ -331,7 +344,7 @@ public sealed class GvcpCameraInstance : IDisposable
 
     private void HandlePacket(byte[] data, IPEndPoint remote)
     {
-        if (data.Length < 8 || data[0] != GvcpKey) return;
+        if (_disposed || data.Length < 8 || data[0] != GvcpKey) return;
         if (_faults.IsDisconnected()) return;
 
         var cmd = BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(2, 2));
@@ -381,7 +394,7 @@ public sealed class GvcpCameraInstance : IDisposable
                     var blockId = BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(10, 2));
                     var firstPkt = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(12, 4)) & 0x00FFFFFFu;
                     var lastPkt = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(16, 4)) & 0x00FFFFFFu;
-                    _streamer.ResendPackets(blockId, firstPkt, lastPkt);
+                    _streamer.QueueResend(blockId, firstPkt, lastPkt);
                 }
                 break;
         }
@@ -414,7 +427,8 @@ public sealed class GvcpCameraInstance : IDisposable
             {
                 var address = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(i * 8, 4));
                 var value = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(i * 8 + 4, 4));
-                if (address is 0x00010000 or 0x00010004 or 0x00010010 && value != ReadRegister(address))
+                if ((address is 0x00010000 or 0x00010004 or 0x00010010 ||
+                    _streamer.IsAcquiring && address is 0x00010018 or 0x00010024 or 0x00010028 or 0x0D00 or 0x0D18) && value != ReadRegister(address))
                 {
                     SendAck(remote, AckWriteReg, reqId, [], 0x8006);
                     return;
@@ -702,10 +716,16 @@ public sealed class GvcpCameraInstance : IDisposable
 
     public void Dispose()
     {
+        lock (_handleLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _streamer.StopAcquisition(abort: true);
+        }
         _cts.Cancel();
-        _streamer.Dispose();
         _udp.Dispose();
-        try { _rxTask?.Wait(300); } catch { }
+        _rxTask?.GetAwaiter().GetResult();
+        _streamer.Dispose();
         _cts.Dispose();
     }
 }

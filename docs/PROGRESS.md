@@ -3,11 +3,15 @@
 ## P01 — foundation
 
 - Release build and XML schema passed.
-- Seven offline regression tests passed.
+- Nine offline regression tests passed.
 - WSL candidate: 100 sequential and 100 concurrently scheduled camera add/remove cycles passed. Duplicate/invalid MAC and invalid image creation rejected.
 - Default and dual camera templates started. eth0 address list returned to baseline after shutdown.
 - MVS, HALCON and VisionPro each acquired 640x480 Mono8 from the local candidate. VisionPro disconnect succeeded after retry.
-- Remaining: complete RGB and detailed SDK configuration/trigger baselines, explicit pre-existing alias ownership and load/start race cases.
+- Pre-existing alias preserved; MVS RGB8Packed 640x480 payload 921600 verified. Load/start race verified. SDK protocol and trigger checks continue in P02/P03.
 - Existing ImageSharp 2.1.8 vulnerability warnings remain.
 
-P02–P05 pending.
+## P02 — acquisition
+- Four acquisition regression tests passed: 100 start/stop, old session isolation, delay cancellation, 60 UDP frames with exact payload, bounded queue, 1000 software sends and independent streams.
+- Candidate WSL smoke: all three SDKs acquired Mono8 and closed successfully.
+- Remaining extended SDK trigger, large-frame stop and resend timing verification.
+- P03–P05 pending.
