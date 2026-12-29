@@ -1,0 +1,47 @@
+{
+  "adminPort": 13956,
+  "cameras": [
+    {
+      "id": "cam1",
+      "userDefinedName": "CAM_TOP",
+      "vendorName": "VirtualCam",
+      "modelName": "VGC-AreaScan-Mono",
+      "serialNumber": "VGC00000001",
+      "ip": "auto",
+      "width": 640,
+      "height": 480,
+      "pixelFormat": "Mono8",
+      "fps": 10,
+      "triggerMode": "Off",
+      "triggerSource": "Software",
+      "exposureUs": 10000,
+      "gain": 0,
+      "source": {
+        "type": "pattern",
+        "resizeMode": "auto",
+        "loop": true
+      }
+    },
+    {
+      "id": "cam2",
+      "userDefinedName": "CAM_SIDE",
+      "vendorName": "VirtualCam",
+      "modelName": "VGC-AreaScan-Color",
+      "serialNumber": "VGC00000002",
+      "ip": "auto",
+      "width": 640,
+      "height": 480,
+      "pixelFormat": "RGB8Packed",
+      "fps": 10,
+      "triggerMode": "Off",
+      "triggerSource": "Software",
+      "exposureUs": 10000,
+      "gain": 0,
+      "source": {
+        "type": "pattern",
+        "resizeMode": "auto",
+        "loop": true
+      }
+    }
+  ]
+}

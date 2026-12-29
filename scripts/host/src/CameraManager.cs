@@ -1,0 +1,295 @@
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Net;
+using System.Net.NetworkInformation;
+using System.Net.Sockets;
+
+namespace VirtualCameraHost;
+
+public sealed class CameraManager : IDisposable
+{
+    private const int GvcpPort = 3956;
+    private readonly JsonLogger _log;
+    private readonly object _sync = new();
+    private readonly Dictionary<string, GvcpCameraInstance> _cameras = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _addedAliases = new(StringComparer.OrdinalIgnoreCase);
+    private readonly CancellationTokenSource _cts = new();
+
+    private readonly UdpClient? _bcastUdp;
+    private readonly Task? _bcastTask;
+
+    public string InterfaceName { get; }
+    public IPAddress PrimaryIp { get; }
+    public IPAddress SubnetMask { get; }
+    public int PrefixLength { get; }
+    public byte[] BaseMac { get; }
+
+    public CameraManager(JsonLogger log)
+    {
+        _log = log;
+        var (ifName, ip, mask, mac) = DetectPrimaryInterface();
+        InterfaceName = ifName;
+        PrimaryIp = ip;
+        SubnetMask = mask;
+        PrefixLength = MaskToPrefixLength(mask);
+        BaseMac = mac;
+
+        if (OperatingSystem.IsLinux())
+        {
+            TryRunIp($"link set {InterfaceName} mtu 1500");
+        }
+
+        // 共享的 0.0.0.0:3956 广播发现监听，向所有虚拟相机实例分发 DISCOVERY_CMD
+        try
+        {
+            _bcastUdp = new UdpClient();
+            _bcastUdp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+            _bcastUdp.Client.EnableBroadcast = true;
+            _bcastUdp.Client.Bind(new IPEndPoint(IPAddress.Any, GvcpPort));
+            _bcastTask = Task.Run(() => BroadcastReceiveLoopAsync(_cts.Token), _cts.Token);
+        }
+        catch (SocketException ex)
+        {
+            _log.Warn("NET", $"Shared broadcast listener unavailable: {ex.Message}");
+        }
+
+        _log.Info("NET", $"Primary interface={InterfaceName} ip={PrimaryIp}/{PrefixLength} mac={BitConverter.ToString(BaseMac).Replace('-', ':')}");
+    }
+
+    public CameraStatus AddCamera(CameraConfig cfg)
+    {
+        ProtocolConstants.ValidateCameraConfig(cfg);
+        lock (_sync)
+        {
+            if (_cameras.ContainsKey(cfg.Id))
+                throw new InvalidOperationException($"Camera '{cfg.Id}' already exists.");
+            if (_cameras.Values.Any(c => string.Equals(c.GetStatus().SerialNumber, cfg.SerialNumber, StringComparison.OrdinalIgnoreCase)))
+                throw new InvalidOperationException($"Serial number '{cfg.SerialNumber}' already in use.");
+
+            var (ip, isAlias) = AllocateIpLocked(cfg.Ip);
+            if (_cameras.Values.Any(c => c.Ip.Equals(ip)))
+                throw new InvalidOperationException($"IP '{ip}' already in use by another camera.");
+
+            if (isAlias && OperatingSystem.IsLinux())
+            {
+                if (!TryRunIp($"addr replace {ip}/{PrefixLength} dev {InterfaceName}"))
+                    throw new InvalidOperationException($"Failed to add IP alias {ip}/{PrefixLength} on {InterfaceName}.");
+                _addedAliases.Add(ip.ToString());
+            }
+
+            var mac = ResolveMacLocked(cfg.Mac, _cameras.Count);
+            var instance = new GvcpCameraInstance(cfg, ip, SubnetMask, mac, isAlias, GvcpPort, _log);
+            _cameras[cfg.Id] = instance;
+            return instance.GetStatus();
+        }
+    }
+
+    public bool RemoveCamera(string id)
+    {
+        GvcpCameraInstance? removed;
+        lock (_sync)
+        {
+            if (!_cameras.Remove(id, out removed)) return false;
+        }
+        removed.Dispose();
+        if (removed.IsAlias && OperatingSystem.IsLinux())
+        {
+            var ipStr = removed.Ip.ToString();
+            TryRunIp($"addr del {ipStr}/{PrefixLength} dev {InterfaceName}");
+            lock (_sync) _addedAliases.Remove(ipStr);
+        }
+        _log.Info("CAM", $"Removed camera '{id}'", id);
+        return true;
+    }
+
+    public GvcpCameraInstance GetCamera(string id)
+    {
+        lock (_sync)
+        {
+            if (!_cameras.TryGetValue(id, out var cam))
+                throw new KeyNotFoundException($"Camera '{id}' not found.");
+            return cam;
+        }
+    }
+
+    public List<CameraStatus> ListStatuses()
+    {
+        lock (_sync)
+        {
+            return _cameras.Values.Select(c => c.GetStatus()).ToList();
+        }
+    }
+
+    private (IPAddress Ip, bool IsAlias) AllocateIpLocked(string? requested)
+    {
+        if (!string.IsNullOrWhiteSpace(requested) && !string.Equals(requested, "auto", StringComparison.OrdinalIgnoreCase))
+        {
+            var parsed = IPAddress.Parse(requested.Trim());
+            return (parsed, !parsed.Equals(PrimaryIp));
+        }
+
+        // 第一台相机复用 eth0 主 IP，后续相机自动挂载同网段空闲别名 IP
+        if (!_cameras.Values.Any(c => c.Ip.Equals(PrimaryIp)))
+        {
+            return (PrimaryIp, false);
+        }
+
+        var used = _cameras.Values.Select(c => IpToUInt32(c.Ip)).ToHashSet();
+        var mask = IpToUInt32(SubnetMask);
+        var net = IpToUInt32(PrimaryIp) & mask;
+        var bcast = net | ~mask;
+
+        for (uint host = 201; net + host < bcast; host++)
+        {
+            var candidate = net + host;
+            if (!used.Contains(candidate) && candidate != IpToUInt32(PrimaryIp) && candidate != net + 1)
+            {
+                return (UInt32ToIp(candidate), true);
+            }
+        }
+        throw new InvalidOperationException("No free IP address available in subnet for virtual camera.");
+    }
+
+    private byte[] ResolveMacLocked(string? requested, int index)
+    {
+        if (!string.IsNullOrWhiteSpace(requested))
+        {
+            var parts = requested.Split([':', '-'], StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length == 6)
+            {
+                return parts.Select(p => Convert.ToByte(p, 16)).ToArray();
+            }
+        }
+
+        var mac = (byte[])BaseMac.Clone();
+        if (index > 0)
+        {
+            mac[5] = (byte)((mac[5] + index) & 0xFF);
+            // 置为本地管理单播 MAC 位（保持与 eth0 同网段区分）
+            mac[0] = (byte)((mac[0] | 0x02) & 0xFE);
+        }
+        return mac;
+    }
+
+    private async Task BroadcastReceiveLoopAsync(CancellationToken ct)
+    {
+        if (_bcastUdp is null) return;
+        while (!ct.IsCancellationRequested)
+        {
+            UdpReceiveResult rx;
+            try
+            {
+                rx = await _bcastUdp.ReceiveAsync(ct);
+            }
+            catch (OperationCanceledException) { break; }
+            catch (ObjectDisposedException) { break; }
+            catch { continue; }
+
+            if (rx.Buffer.Length < 8 || rx.Buffer[0] != 0x42) continue;
+            var cmd = BinaryPrimitives.ReadUInt16BigEndian(rx.Buffer.AsSpan(2, 2));
+            if (cmd != 0x0002) continue; // Only broadcast DISCOVERY_CMD
+
+            List<GvcpCameraInstance> snapshot;
+            lock (_sync) snapshot = _cameras.Values.ToList();
+            foreach (var cam in snapshot)
+            {
+                cam.DispatchBroadcastPacket(rx.Buffer, rx.RemoteEndPoint);
+            }
+        }
+    }
+
+    private static (string Name, IPAddress Ip, IPAddress Mask, byte[] Mac) DetectPrimaryInterface()
+    {
+        var candidates = NetworkInterface.GetAllNetworkInterfaces()
+            .Where(ni => ni.OperationalStatus == OperationalStatus.Up && ni.NetworkInterfaceType != NetworkInterfaceType.Loopback)
+            .OrderByDescending(ni => ni.Name == "eth0" ? 10 : ni.NetworkInterfaceType == NetworkInterfaceType.Ethernet ? 5 : 1)
+            .ToList();
+
+        foreach (var ni in candidates)
+        {
+            var ua = ni.GetIPProperties().UnicastAddresses
+                .FirstOrDefault(a => a.Address.AddressFamily == AddressFamily.InterNetwork);
+            if (ua is null) continue;
+            var mac = ni.GetPhysicalAddress()?.GetAddressBytes();
+            var validMac = (mac is { Length: 6 } && mac.Any(b => b != 0))
+                ? mac
+                : [0x02, 0x56, 0x43, 0x41, 0x4D, 0x01];
+            return (ni.Name, ua.Address, ua.IPv4Mask ?? IPAddress.Parse("255.255.255.0"), validMac);
+        }
+
+        return ("lo", IPAddress.Loopback, IPAddress.Parse("255.0.0.0"), [0x02, 0x56, 0x43, 0x41, 0x4D, 0x01]);
+    }
+
+    private bool TryRunIp(string args)
+    {
+        try
+        {
+            using var p = Process.Start(new ProcessStartInfo("ip", args)
+            {
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            });
+            if (p is null) return false;
+            p.WaitForExit(3000);
+            if (p.ExitCode != 0)
+            {
+                _log.Warn("NET", $"`ip {args}` exited {p.ExitCode}: {p.StandardError.ReadToEnd().Trim()}");
+                return false;
+            }
+            return true;
+        }
+        catch (Exception ex)
+        {
+            _log.Warn("NET", $"`ip {args}` failed: {ex.Message}");
+            return false;
+        }
+    }
+
+    private static int MaskToPrefixLength(IPAddress mask)
+    {
+        var val = IpToUInt32(mask);
+        var count = 0;
+        for (int i = 31; i >= 0; i--)
+        {
+            if (((val >> i) & 1u) == 1u) count++;
+            else break;
+        }
+        return count;
+    }
+
+    private static uint IpToUInt32(IPAddress ip) => BinaryPrimitives.ReadUInt32BigEndian(ip.GetAddressBytes());
+
+    private static IPAddress UInt32ToIp(uint val)
+    {
+        var bytes = new byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(bytes, val);
+        return new IPAddress(bytes);
+    }
+
+    public void Dispose()
+    {
+        _cts.Cancel();
+        _bcastUdp?.Dispose();
+        try { _bcastTask?.Wait(300); } catch { }
+
+        List<GvcpCameraInstance> cams;
+        List<string> aliases;
+        lock (_sync)
+        {
+            cams = _cameras.Values.ToList();
+            _cameras.Clear();
+            aliases = _addedAliases.ToList();
+            _addedAliases.Clear();
+        }
+        foreach (var cam in cams) cam.Dispose();
+        if (OperatingSystem.IsLinux())
+        {
+            foreach (var ip in aliases)
+            {
+                TryRunIp($"addr del {ip}/{PrefixLength} dev {InterfaceName}");
+            }
+        }
+        _cts.Dispose();
+    }
+}

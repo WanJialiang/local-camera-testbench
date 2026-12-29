@@ -1,0 +1,16 @@
+# Prebuilt WSL2 Linux binary (distributed via GitHub Releases)
+scripts/host/VirtualCameraHost
+
+# .NET build artifacts
+**/bin/
+**/obj/
+.vs/
+*.user
+
+# OS / local secrets
+.DS_Store
+Thumbs.db
+.env
+.env.local
+*.pem
+*.key

@@ -1,0 +1,26 @@
+{
+  "adminPort": 13956,
+  "cameras": [
+    {
+      "id": "cam1",
+      "userDefinedName": "SimCam01",
+      "vendorName": "VirtualCam",
+      "modelName": "VGC-AreaScan-Sim",
+      "serialNumber": "VGC00000001",
+      "ip": "auto",
+      "width": 640,
+      "height": 480,
+      "pixelFormat": "Mono8",
+      "fps": 10,
+      "triggerMode": "Off",
+      "triggerSource": "Software",
+      "exposureUs": 10000,
+      "gain": 0,
+      "source": {
+        "type": "pattern",
+        "resizeMode": "auto",
+        "loop": true
+      }
+    }
+  ]
+}

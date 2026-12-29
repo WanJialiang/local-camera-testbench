@@ -1,0 +1,655 @@
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Text;
+
+namespace VirtualCameraHost;
+
+public sealed class GvcpCameraInstance : IDisposable
+{
+    private const ushort GvcpKey = 0x42;
+    private const ushort CmdDiscovery = 0x0002;
+    private const ushort AckDiscovery = 0x0003;
+    private const ushort CmdPacketResend = 0x0040;
+    private const ushort CmdReadReg = 0x0080;
+    private const ushort AckReadReg = 0x0081;
+    private const ushort CmdWriteReg = 0x0082;
+    private const ushort AckWriteReg = 0x0083;
+    private const ushort CmdReadMem = 0x0084;
+    private const ushort AckReadMem = 0x0085;
+    private const ushort CmdWriteMem = 0x0086;
+    private const ushort AckWriteMem = 0x0087;
+
+    private readonly CameraConfig _cfg;
+    private readonly IPAddress _ip;
+    private readonly IPAddress _mask;
+    private readonly byte[] _macBytes;
+    private readonly int _gvcpPort;
+    private readonly JsonLogger _log;
+    private readonly byte[] _xmlBytes;
+    private readonly byte[] _firstUrlBytes;
+    private readonly byte[] _userDefinedName = new byte[16];
+    private readonly Dictionary<uint, uint> _regs = new();
+    private readonly object _handleLock = new();
+    private readonly Dictionary<string, long> _recentDiscovery = new();
+    private readonly ImageSourceProvider _source;
+    private readonly FaultController _faults;
+    private readonly GvspStreamer _streamer;
+    private readonly UdpClient _udp;
+    private readonly CancellationTokenSource _cts = new();
+    private Task? _rxTask;
+
+    private uint _ccp;
+    private IPAddress? _controllerIp;
+    private long _lastControllerTick;
+
+    public string Id => _cfg.Id;
+    public IPAddress Ip => _ip;
+    public bool IsAlias { get; }
+
+    public GvcpCameraInstance(CameraConfig cfg, IPAddress ip, IPAddress mask, byte[] macBytes, bool isAlias, int gvcpPort, JsonLogger log)
+    {
+        ProtocolConstants.ValidateCameraConfig(cfg);
+        _cfg = cfg;
+        _ip = ip;
+        _mask = mask;
+        _macBytes = (byte[])macBytes.Clone();
+        IsAlias = isAlias;
+        _gvcpPort = gvcpPort;
+        _log = log;
+
+        _xmlBytes = GenICamXmlBuilder.BuildAlignedXmlBytes(cfg.ModelName, cfg.VendorName);
+        var url = $"Local:VirtualCam.xml;{GenICamXmlBuilder.XmlBaseAddress:x8};{_xmlBytes.Length:x}";
+        _firstUrlBytes = new byte[512];
+        var urlAscii = Encoding.ASCII.GetBytes(url);
+        Buffer.BlockCopy(urlAscii, 0, _firstUrlBytes, 0, Math.Min(urlAscii.Length, 511));
+        WriteAscii(_userDefinedName, cfg.UserDefinedName);
+
+        _source = new ImageSourceProvider(cfg.Id, log);
+        _faults = new FaultController();
+
+        _regs[0x00010000] = (uint)cfg.Width;
+        _regs[0x00010004] = (uint)cfg.Height;
+        _regs[0x00010008] = 0;
+        _regs[0x0001000C] = 0;
+        _regs[0x00010010] = ProtocolConstants.PixelFormatCode(cfg.PixelFormat);
+        _regs[0x00010018] = ProtocolConstants.AcqModeContinuous;
+        _regs[0x00010024] = cfg.TriggerMode == "On" ? 1u : 0u;
+        _regs[0x00010028] = cfg.TriggerSource == "Line0" ? 1u : 0u;
+        _regs[0x00010030] = (uint)Math.Clamp(Math.Round(cfg.ExposureUs), 10, 1_000_000);
+        _regs[0x00010034] = (uint)Math.Clamp(cfg.Gain, 0, 100);
+        _regs[0x00010038] = (uint)Math.Round(cfg.Fps * 100);
+        _regs[0x0001003C] = 0;
+        _regs[0x00010040] = 0;
+        _regs[0x00010044] = 0;
+        _regs[0x00010048] = 0;
+        _regs[0x0001004C] = 1;
+        _regs[0x00010050] = 0;
+        _regs[0x00010064] = 0;
+        _regs[0x0001006C] = (uint)ProtocolConstants.BytesPerPixel(cfg.PixelFormat);
+
+        _regs[0x0934] = 0xE0000004u; // UN | SN | HeartbeatDisable | PacketResend
+        _regs[0x0938] = 3000;
+        _regs[0x0950] = 0;
+        _regs[0x0954] = 0;
+        _regs[0x0958] = 1000;
+        _regs[0x0D00] = 0;
+        _regs[0x0D04] = 1500;
+        _regs[0x0D08] = 0;
+        _regs[0x0D18] = 0;
+        _regs[0x0D24] = 0;
+
+        _udp = new UdpClient();
+        _udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+        _udp.Client.EnableBroadcast = true;
+        _udp.Client.Bind(new IPEndPoint(_ip, _gvcpPort));
+
+        _streamer = new GvspStreamer(cfg.Id, _ip, _source, _faults, log)
+        {
+            Width = cfg.Width,
+            Height = cfg.Height,
+            PixelFormat = cfg.PixelFormat,
+            FrameRate = cfg.Fps,
+            TriggerMode = _regs[0x00010024],
+            TriggerSource = _regs[0x00010028],
+            AcquisitionMode = _regs[0x00010018]
+        };
+
+        // 初始化图像源（若指定了 file/folder 且 auto 模式则自动对齐宽高）
+        if (!string.Equals(cfg.Source.Type, "pattern", StringComparison.OrdinalIgnoreCase))
+        {
+            ApplySource(cfg.Source);
+        }
+
+        _rxTask = Task.Run(() => ReceiveLoopAsync(_cts.Token), _cts.Token);
+        _log.Info("CAM", $"Started camera '{cfg.Id}' ({cfg.UserDefinedName}, SN={cfg.SerialNumber}) at {_ip}:{_gvcpPort} mac={FormatMac(_macBytes)} {cfg.Width}x{cfg.Height} {cfg.PixelFormat}", cfg.Id);
+    }
+
+    public void DispatchBroadcastPacket(byte[] data, IPEndPoint remote)
+    {
+        lock (_handleLock)
+        {
+            HandlePacket(data, remote);
+        }
+    }
+
+    public void ApplySource(ImageSourceConfig src)
+    {
+        bool canResize;
+        lock (_handleLock)
+        {
+            canResize = _regs.GetValueOrDefault(0x0001003Cu) == 0 && !_streamer.IsAcquiring;
+        }
+
+        var (autoW, autoH) = _source.Configure(src, canResize);
+        if (autoW.HasValue && autoH.HasValue)
+        {
+            lock (_handleLock)
+            {
+                _regs[0x00010000] = (uint)autoW.Value;
+                _regs[0x00010004] = (uint)autoH.Value;
+                _streamer.Width = autoW.Value;
+                _streamer.Height = autoH.Value;
+            }
+            _log.Info("CAM", $"Auto-resized camera dimensions to {autoW.Value}x{autoH.Value}", _cfg.Id);
+        }
+    }
+
+    public void UpdateConfig(ConfigUpdateRequest req)
+    {
+        lock (_handleLock)
+        {
+            if (req.Width.HasValue)
+            {
+                var w = ProtocolConstants.AlignWidth(req.Width.Value);
+                _regs[0x00010000] = (uint)w;
+                _streamer.Width = w;
+            }
+            if (req.Height.HasValue)
+            {
+                var h = ProtocolConstants.AlignHeight(req.Height.Value);
+                _regs[0x00010004] = (uint)h;
+                _streamer.Height = h;
+            }
+            if (!string.IsNullOrWhiteSpace(req.PixelFormat))
+            {
+                var fmt = ProtocolConstants.NormalizePixelFormat(req.PixelFormat);
+                _regs[0x00010010] = ProtocolConstants.PixelFormatCode(fmt);
+                _regs[0x0001006C] = (uint)ProtocolConstants.BytesPerPixel(fmt);
+                _streamer.PixelFormat = fmt;
+            }
+            if (req.Fps.HasValue)
+            {
+                var fps = Math.Clamp(req.Fps.Value, 0.2, 120.0);
+                _regs[0x00010038] = (uint)Math.Round(fps * 100);
+                _streamer.FrameRate = fps;
+            }
+            if (!string.IsNullOrWhiteSpace(req.TriggerMode))
+            {
+                var tm = ProtocolConstants.NormalizeTriggerMode(req.TriggerMode);
+                _regs[0x00010024] = tm == "On" ? 1u : 0u;
+                _streamer.TriggerMode = _regs[0x00010024];
+            }
+            if (!string.IsNullOrWhiteSpace(req.TriggerSource))
+            {
+                var ts = ProtocolConstants.NormalizeTriggerSource(req.TriggerSource);
+                _regs[0x00010028] = ts == "Line0" ? 1u : 0u;
+                _streamer.TriggerSource = _regs[0x00010028];
+            }
+            if (req.ExposureUs.HasValue)
+            {
+                _regs[0x00010030] = (uint)Math.Clamp(Math.Round(req.ExposureUs.Value), 10, 1_000_000);
+            }
+            if (req.Gain.HasValue)
+            {
+                _regs[0x00010034] = (uint)Math.Clamp(req.Gain.Value, 0, 100);
+            }
+        }
+        _log.Info("CAM", $"Updated config: {_streamer.Width}x{_streamer.Height} {_streamer.PixelFormat} fps={_streamer.FrameRate:F2} trig={(_streamer.TriggerMode == 1 ? "On" : "Off")}/{(_streamer.TriggerSource == 1 ? "Line0" : "Software")}", _cfg.Id);
+    }
+
+    public int Trigger(int count, int intervalMs)
+    {
+        var fired = 0;
+        var n = Math.Clamp(count, 1, 1000);
+        for (int i = 0; i < n; i++)
+        {
+            if (_streamer.FireHardwareTrigger()) fired++;
+            if (i + 1 < n && intervalMs > 0) Thread.Sleep(intervalMs);
+        }
+        return fired;
+    }
+
+    public void ApplyFault(FaultRequest req)
+    {
+        _faults.Apply(req);
+        if (_faults.IsDisconnected())
+        {
+            _ccp = 0;
+            _controllerIp = null;
+        }
+        _log.Warn("FAULT", $"Applied fault={req.Fault} count={req.Count} ms={req.Ms}", _cfg.Id);
+    }
+
+    public CameraStatus GetStatus()
+    {
+        lock (_handleLock)
+        {
+            return new CameraStatus
+            {
+                Id = _cfg.Id,
+                UserDefinedName = ReadAscii(_userDefinedName),
+                SerialNumber = _cfg.SerialNumber,
+                ModelName = _cfg.ModelName,
+                Ip = _ip.ToString(),
+                Mac = FormatMac(_macBytes),
+                Width = _streamer.Width,
+                Height = _streamer.Height,
+                PixelFormat = _streamer.PixelFormat,
+                Fps = _streamer.FrameRate,
+                TriggerMode = _streamer.TriggerMode == 1 ? "On" : "Off",
+                TriggerSource = _streamer.TriggerSource == 1 ? "Line0" : "Software",
+                AcquisitionMode = _streamer.AcquisitionMode switch
+                {
+                    ProtocolConstants.AcqModeSingleFrame => "SingleFrame",
+                    ProtocolConstants.AcqModeMultiFrame => "MultiFrame",
+                    _ => "Continuous"
+                },
+                IsAcquiring = _streamer.IsAcquiring,
+                Locked = _regs.GetValueOrDefault(0x0001003Cu) != 0,
+                ExposureUs = _regs.GetValueOrDefault(0x00010030u),
+                Gain = (int)_regs.GetValueOrDefault(0x00010034u),
+                FramesSent = _streamer.FramesSent,
+                SourceType = _source.SourceType,
+                LastSource = _source.LastSource,
+                ControllerIp = _controllerIp?.ToString(),
+                Faults = _faults.GetSnapshot()
+            };
+        }
+    }
+
+    private async Task ReceiveLoopAsync(CancellationToken ct)
+    {
+        while (!ct.IsCancellationRequested)
+        {
+            UdpReceiveResult rx;
+            try
+            {
+                rx = await _udp.ReceiveAsync(ct);
+            }
+            catch (OperationCanceledException) { break; }
+            catch (ObjectDisposedException) { break; }
+            catch (SocketException ex)
+            {
+                _log.Warn("GVCP", $"SocketException: {ex.Message}", _cfg.Id);
+                continue;
+            }
+
+            lock (_handleLock)
+            {
+                HandlePacket(rx.Buffer, rx.RemoteEndPoint);
+            }
+        }
+    }
+
+    private void HandlePacket(byte[] data, IPEndPoint remote)
+    {
+        if (data.Length < 8 || data[0] != GvcpKey) return;
+        if (_faults.IsDisconnected()) return;
+
+        var cmd = BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(2, 2));
+        var len = BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(4, 2));
+        var reqId = BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(6, 2));
+
+        CheckHeartbeatTimeout();
+        if (_controllerIp is not null && remote.Address.Equals(_controllerIp))
+        {
+            _lastControllerTick = Stopwatch.GetTimestamp();
+        }
+
+        switch (cmd)
+        {
+            case CmdDiscovery:
+                var key = $"{remote}:{reqId}";
+                var now = Stopwatch.GetTimestamp();
+                if (_recentDiscovery.TryGetValue(key, out var last) &&
+                    Stopwatch.GetElapsedTime(last, now).TotalMilliseconds < 50)
+                {
+                    break;
+                }
+                _recentDiscovery[key] = now;
+                if (_recentDiscovery.Count > 64) _recentDiscovery.Clear();
+                SendAck(remote, AckDiscovery, reqId, BuildDiscoveryPayload());
+                break;
+
+            case CmdReadReg:
+                HandleReadReg(remote, reqId, data.AsSpan(8, Math.Min(len, data.Length - 8)));
+                break;
+
+            case CmdWriteReg:
+                HandleWriteReg(remote, reqId, data.AsSpan(8, Math.Min(len, data.Length - 8)));
+                break;
+
+            case CmdReadMem:
+                HandleReadMem(remote, reqId, data.AsSpan(8, Math.Min(len, data.Length - 8)));
+                break;
+
+            case CmdWriteMem:
+                HandleWriteMem(remote, reqId, data.AsSpan(8, Math.Min(len, data.Length - 8)));
+                break;
+
+            case CmdPacketResend:
+                if (len >= 12 && data.Length >= 20)
+                {
+                    var blockId = BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(10, 2));
+                    var firstPkt = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(12, 4)) & 0x00FFFFFFu;
+                    var lastPkt = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(16, 4)) & 0x00FFFFFFu;
+                    _streamer.ResendPackets(blockId, firstPkt, lastPkt);
+                }
+                break;
+        }
+    }
+
+    private void HandleReadReg(IPEndPoint remote, ushort reqId, ReadOnlySpan<byte> payload)
+    {
+        var count = payload.Length / 4;
+        var outBuf = new byte[count * 4];
+        for (int i = 0; i < count; i++)
+        {
+            var addr = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(i * 4, 4));
+            BinaryPrimitives.WriteUInt32BigEndian(outBuf.AsSpan(i * 4, 4), ReadRegister(addr));
+        }
+        SendAck(remote, AckReadReg, reqId, outBuf);
+    }
+
+    private void HandleWriteReg(IPEndPoint remote, ushort reqId, ReadOnlySpan<byte> payload)
+    {
+        var count = payload.Length / 8;
+        for (int i = 0; i < count; i++)
+        {
+            var addr = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(i * 8, 4));
+            var val = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(i * 8 + 4, 4));
+            WriteRegister(addr, val, remote.Address);
+        }
+        var outBuf = new byte[4];
+        BinaryPrimitives.WriteUInt16BigEndian(outBuf.AsSpan(2, 2), (ushort)count);
+        SendAck(remote, AckWriteReg, reqId, outBuf);
+    }
+
+    private void HandleReadMem(IPEndPoint remote, ushort reqId, ReadOnlySpan<byte> payload)
+    {
+        if (payload.Length < 8) return;
+        var addr = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(0, 4));
+        var count = BinaryPrimitives.ReadUInt16BigEndian(payload.Slice(6, 2));
+        var outBuf = new byte[4 + count];
+        BinaryPrimitives.WriteUInt32BigEndian(outBuf.AsSpan(0, 4), addr);
+        ReadMemory(addr, outBuf.AsSpan(4, count));
+        SendAck(remote, AckReadMem, reqId, outBuf);
+    }
+
+    private void HandleWriteMem(IPEndPoint remote, ushort reqId, ReadOnlySpan<byte> payload)
+    {
+        if (payload.Length < 4) return;
+        var addr = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(0, 4));
+        var bytes = payload.Slice(4);
+        if (addr >= 0x00E8 && addr < 0x00F8)
+        {
+            var offset = (int)(addr - 0x00E8);
+            var copy = Math.Min(bytes.Length, _userDefinedName.Length - offset);
+            bytes.Slice(0, copy).CopyTo(_userDefinedName.AsSpan(offset, copy));
+        }
+        var outBuf = new byte[4];
+        BinaryPrimitives.WriteUInt16BigEndian(outBuf.AsSpan(2, 2), (ushort)bytes.Length);
+        SendAck(remote, AckWriteMem, reqId, outBuf);
+    }
+
+    private uint ReadRegister(uint addr)
+    {
+        return addr switch
+        {
+            0x0000 => 0x00010002,
+            0x0004 => 0x80000001,
+            0x0008 => BinaryPrimitives.ReadUInt16BigEndian(_macBytes.AsSpan(0, 2)),
+            0x000C => BinaryPrimitives.ReadUInt32BigEndian(_macBytes.AsSpan(2, 4)),
+            0x0010 => 0x00000007,
+            0x0014 => 0x00000005,
+            0x0024 => IpToUInt32(_ip),
+            0x0034 => IpToUInt32(_mask),
+            0x0044 => 0,
+            0x0600 => 1,
+            0x0900 => 0,
+            0x0904 => 1,
+            0x0934 => _regs.GetValueOrDefault(0x0934u, 0xE0000004u),
+            0x0938 => _regs.GetValueOrDefault(0x0938u, 3000u),
+            0x093C => 0,
+            0x0940 => 1000000000,
+            0x0A00 => _ccp,
+            0x0D1C => (uint)_streamer.SourcePort,
+            0x0D20 => 0,
+            0x0001006C => (uint)ProtocolConstants.BytesPerPixel(_streamer.PixelFormat),
+            _ => _regs.GetValueOrDefault(addr)
+        };
+    }
+
+    private void WriteRegister(uint addr, uint val, IPAddress senderIp)
+    {
+        switch (addr)
+        {
+            case 0x0A00:
+                _ccp = val;
+                _controllerIp = val == 0 ? null : senderIp;
+                if (val != 0) _lastControllerTick = Stopwatch.GetTimestamp();
+                break;
+
+            case 0x0938:
+                _regs[addr] = Math.Clamp(val, 500, 60000);
+                break;
+
+            case 0x0D00:
+                _regs[addr] = val & 0xFFFF;
+                _streamer.DestPort = (int)(val & 0xFFFF);
+                break;
+
+            case 0x0D04:
+                var pktSize = val & 0xFFFF;
+                if (pktSize >= 576 && pktSize <= 9000)
+                {
+                    _regs[addr] = pktSize;
+                    _streamer.PacketSize = pktSize;
+                }
+                if ((val & 0x80000000u) != 0) _streamer.SendTestPacket(_regs[addr]);
+                break;
+
+            case 0x0D08:
+                _regs[addr] = val;
+                _streamer.PacketDelay = val;
+                break;
+
+            case 0x0D18:
+                _regs[addr] = val;
+                _streamer.DestIp = UInt32ToIp(val);
+                break;
+
+            case 0x00010000:
+                var w = ProtocolConstants.AlignWidth((int)val);
+                _regs[addr] = (uint)w;
+                _streamer.Width = w;
+                break;
+
+            case 0x00010004:
+                var h = ProtocolConstants.AlignHeight((int)val);
+                _regs[addr] = (uint)h;
+                _streamer.Height = h;
+                break;
+
+            case 0x00010010:
+                var fmtName = ProtocolConstants.PixelFormatName(val);
+                _regs[addr] = ProtocolConstants.PixelFormatCode(fmtName);
+                _regs[0x0001006C] = (uint)ProtocolConstants.BytesPerPixel(fmtName);
+                _streamer.PixelFormat = fmtName;
+                break;
+
+            case 0x00010018:
+                _regs[addr] = val;
+                _streamer.AcquisitionMode = val;
+                break;
+
+            case 0x0001001C:
+                if (val == 1) _streamer.StartAcquisition();
+                break;
+
+            case 0x00010020:
+                if (val == 1) _streamer.StopAcquisition();
+                break;
+
+            case 0x00010024:
+                _regs[addr] = val;
+                _streamer.TriggerMode = val;
+                break;
+
+            case 0x00010028:
+                _regs[addr] = val;
+                _streamer.TriggerSource = val;
+                break;
+
+            case 0x0001002C:
+                if (val == 1) _streamer.FireSoftwareTrigger();
+                break;
+
+            case 0x00010038:
+                _regs[addr] = val;
+                _streamer.FrameRate = val / 100.0;
+                break;
+
+            case 0x0001003C:
+                _regs[addr] = val;
+                _streamer.IsLocked = val != 0;
+                break;
+
+            default:
+                _regs[addr] = val;
+                break;
+        }
+    }
+
+    private void ReadMemory(uint addr, Span<byte> dest)
+    {
+        dest.Clear();
+        if (addr >= GenICamXmlBuilder.XmlBaseAddress && addr < GenICamXmlBuilder.XmlBaseAddress + (uint)_xmlBytes.Length)
+        {
+            var offset = (int)(addr - GenICamXmlBuilder.XmlBaseAddress);
+            var copy = Math.Min(dest.Length, _xmlBytes.Length - offset);
+            _xmlBytes.AsSpan(offset, copy).CopyTo(dest);
+            return;
+        }
+        if (addr >= 0x0200 && addr < 0x0400)
+        {
+            var offset = (int)(addr - 0x0200);
+            var copy = Math.Min(dest.Length, _firstUrlBytes.Length - offset);
+            _firstUrlBytes.AsSpan(offset, copy).CopyTo(dest);
+            return;
+        }
+        if (addr >= 0x0048 && addr < 0x00F8)
+        {
+            var block = BuildBootstrapStrings();
+            var offset = (int)(addr - 0x0048);
+            var copy = Math.Min(dest.Length, block.Length - offset);
+            block.AsSpan(offset, copy).CopyTo(dest);
+            return;
+        }
+        for (int i = 0; i + 4 <= dest.Length; i += 4)
+        {
+            BinaryPrimitives.WriteUInt32BigEndian(dest.Slice(i, 4), ReadRegister(addr + (uint)i));
+        }
+    }
+
+    private byte[] BuildDiscoveryPayload()
+    {
+        var buf = new byte[248];
+        BinaryPrimitives.WriteUInt16BigEndian(buf.AsSpan(0, 2), 1);
+        BinaryPrimitives.WriteUInt16BigEndian(buf.AsSpan(2, 2), 2);
+        BinaryPrimitives.WriteUInt32BigEndian(buf.AsSpan(4, 4), 0x80000001);
+        Buffer.BlockCopy(_macBytes, 0, buf, 10, 6);
+        BinaryPrimitives.WriteUInt32BigEndian(buf.AsSpan(16, 4), 0x00000007);
+        BinaryPrimitives.WriteUInt32BigEndian(buf.AsSpan(20, 4), 0x00000005);
+        BinaryPrimitives.WriteUInt32BigEndian(buf.AsSpan(36, 4), IpToUInt32(_ip));
+        BinaryPrimitives.WriteUInt32BigEndian(buf.AsSpan(52, 4), IpToUInt32(_mask));
+        WriteAscii(buf.AsSpan(72, 32), _cfg.VendorName);
+        WriteAscii(buf.AsSpan(104, 32), _cfg.ModelName);
+        WriteAscii(buf.AsSpan(136, 32), "1.0.0");
+        WriteAscii(buf.AsSpan(168, 48), "Standard GigE Vision Virtual Camera");
+        WriteAscii(buf.AsSpan(216, 16), _cfg.SerialNumber);
+        Buffer.BlockCopy(_userDefinedName, 0, buf, 232, 16);
+        return buf;
+    }
+
+    private byte[] BuildBootstrapStrings()
+    {
+        var buf = new byte[176];
+        WriteAscii(buf.AsSpan(0x0048 - 0x0048, 32), _cfg.VendorName);
+        WriteAscii(buf.AsSpan(0x0068 - 0x0048, 32), _cfg.ModelName);
+        WriteAscii(buf.AsSpan(0x0088 - 0x0048, 32), "1.0.0");
+        WriteAscii(buf.AsSpan(0x00A8 - 0x0048, 48), "Standard GigE Vision Virtual Camera");
+        WriteAscii(buf.AsSpan(0x00D8 - 0x0048, 16), _cfg.SerialNumber);
+        Buffer.BlockCopy(_userDefinedName, 0, buf, 0x00E8 - 0x0048, 16);
+        return buf;
+    }
+
+    private void SendAck(IPEndPoint remote, ushort ackCode, ushort reqId, ReadOnlySpan<byte> payload)
+    {
+        var pkt = new byte[8 + payload.Length];
+        BinaryPrimitives.WriteUInt16BigEndian(pkt.AsSpan(2, 2), ackCode);
+        BinaryPrimitives.WriteUInt16BigEndian(pkt.AsSpan(4, 2), (ushort)payload.Length);
+        BinaryPrimitives.WriteUInt16BigEndian(pkt.AsSpan(6, 2), reqId);
+        payload.CopyTo(pkt.AsSpan(8));
+        _udp.Send(pkt, pkt.Length, remote);
+    }
+
+    private void CheckHeartbeatTimeout()
+    {
+        if (_ccp == 0 || _controllerIp is null) return;
+        var timeoutMs = _regs.GetValueOrDefault(0x0938u, 3000u);
+        if (timeoutMs == 0) return;
+        var elapsed = Stopwatch.GetElapsedTime(_lastControllerTick).TotalMilliseconds;
+        if (elapsed > timeoutMs)
+        {
+            _log.Warn("GVCP", $"Heartbeat timeout ({elapsed:F0}ms > {timeoutMs}ms), releasing CCP", _cfg.Id);
+            _ccp = 0;
+            _controllerIp = null;
+        }
+    }
+
+    private static uint IpToUInt32(IPAddress ip) => BinaryPrimitives.ReadUInt32BigEndian(ip.GetAddressBytes());
+
+    private static IPAddress UInt32ToIp(uint val)
+    {
+        var bytes = new byte[4];
+        BinaryPrimitives.WriteUInt32BigEndian(bytes, val);
+        return new IPAddress(bytes);
+    }
+
+    private static void WriteAscii(Span<byte> dest, string text)
+    {
+        var bytes = Encoding.ASCII.GetBytes(text ?? "");
+        var len = Math.Min(bytes.Length, dest.Length - 1);
+        bytes.AsSpan(0, len).CopyTo(dest);
+    }
+
+    private static string ReadAscii(ReadOnlySpan<byte> src)
+    {
+        var idx = src.IndexOf((byte)0);
+        return Encoding.ASCII.GetString(idx >= 0 ? src[..idx] : src);
+    }
+
+    private static string FormatMac(byte[] mac) => BitConverter.ToString(mac).Replace('-', ':');
+
+    public void Dispose()
+    {
+        _cts.Cancel();
+        _streamer.Dispose();
+        _udp.Dispose();
+        try { _rxTask?.Wait(300); } catch { }
+        _cts.Dispose();
+    }
+}
