@@ -19,4 +19,12 @@
 - Explicit XSD passed; absent XSD returned exit code 2.
 - Dedicated paused test host reported Unresponsive and verified force stop terminated it; eth0 retained baseline primary address.
 - Content-addressed deployment avoids replacing running binary. PID reuse and concurrent startup further regression pending.
-- P05 pending.
+- ## P05 – performance candidate
+- Pattern double buffer and bounded log error reporting implemented.
+- 30-frame direct Pattern generation benchmark, baseline vs two-buffer bytes/frame:
+  - 640x480 Mono8: 307555 vs 20814
+  - 1920x1080 Mono8: 2073844 vs 138463
+  - 1920x1080 RGB8Packed: 6221060 vs 414959
+  - 3840x2160 RGB8Packed: 24883460 vs 1659119
+- Buffer benchmark includes two initial allocations, does not measure actual network throughput.
+- All 18 automated tests passed. Final candidate SDK smoke, deployment and endurance pending.

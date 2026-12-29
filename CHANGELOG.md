@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### V1.1 candidate
+- Transactional camera resource allocation and atomic image configuration.
+- Bounded acquisition sessions, cancellation, ownership and heartbeat handling.
+- SingleFrame and MultiFrame, GevSCPD, XML versioning and resend consistency.
+- Verified instance identity, staged host deployment, explicit schema selection and targeted force stop.
+- Pattern buffer reuse and regression tests. Final SDK endurance and installation acceptance are tracked in docs/PROGRESS.md.
+
+
 ### Fixed
 - Prevented MAC address collisions during dynamic camera `add` / `remove` cycles by tracking a monotonic nonce against active MACs, with IP alias rollback if camera initialization fails (`CameraManager`).
 - Fixed `fault disconnect` race condition by locking CCP/controller/lock reset under `_handleLock` and stopping active GVSP acquisition immediately (`GvcpCameraInstance`).

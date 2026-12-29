@@ -37,6 +37,8 @@ public sealed class GvspStreamer : IDisposable
     private byte[] _sendBuf = new byte[8 + 8192];
     private ushort _lastBlockId;
     private byte[]? _lastImageBytes;
+    private byte[]? _patternWork;
+    private bool _lastWasPattern;
     private int _lastWidth;
     private int _lastHeight;
     private int _lastMaxChunk;
@@ -348,7 +350,7 @@ public sealed class GvspStreamer : IDisposable
         FrameData frame;
         try
         {
-            frame = _source.GetNextFrame(w, h, fmt, blockId, frameNo, locked);
+            frame = _source.GetNextFrame(w, h, fmt, blockId, frameNo, locked, _patternWork);
         }
         catch (Exception ex)
         {
@@ -358,6 +360,7 @@ public sealed class GvspStreamer : IDisposable
 
         Interlocked.Increment(ref _framesAcquired);
         var image = frame.Bytes;
+        if (frame.IsPattern) _patternWork = image;
         var totalBytes = image.Length;
         var pixelFormatCode = ProtocolConstants.PixelFormatCode(fmt);
         var dropCount = _faults.ConsumeDropPackets();
@@ -374,7 +377,7 @@ public sealed class GvspStreamer : IDisposable
             {
                 if (ct.IsCancellationRequested) return false;
                 EnsureSendBuffer(Math.Max(44, 8 + maxChunk));
-                var droppedPackets = new HashSet<uint>();
+                HashSet<uint>? droppedPackets = dropCount > 0 ? new() : null;
 
                 // 1. GVSP Data Leader (44 bytes)
                 WriteLeader(_sendBuf, blockId, ticks, pixelFormatCode, w, h);
@@ -393,7 +396,7 @@ public sealed class GvspStreamer : IDisposable
                     // 若注入丢包故障，从第 2 个 Payload 包开始跳过 dropCount 个包
                     if (dropCount > 0 && packetId >= 2 && droppedCount < dropCount)
                     {
-                        droppedPackets.Add(packetId);
+                        droppedPackets!.Add(packetId);
                         droppedCount++;
                     }
                     else
@@ -406,7 +409,15 @@ public sealed class GvspStreamer : IDisposable
                     while (Stopwatch.GetTimestamp() - pStart < paceTicks)
                     {
                         if (abort.IsCancellationRequested) return false;
-                        Thread.SpinWait(12);
+                        var remainingTicks = paceTicks - (Stopwatch.GetTimestamp() - pStart);
+                        if (remainingTicks >= Stopwatch.Frequency / 1000)
+                        {
+                            if (abort.WaitHandle.WaitOne(1)) return false;
+                        }
+                        else if (remainingTicks > Stopwatch.Frequency / 5000)
+                            Thread.Yield();
+                        else
+                            Thread.SpinWait(12);
                     }
                 }
 
@@ -416,10 +427,16 @@ public sealed class GvspStreamer : IDisposable
                 _udp.Send(_sendBuf, 16, dest);
 
                 _intentionallyDropped.Clear();
-                _intentionallyDropped.UnionWith(droppedPackets);
+                if (droppedPackets != null) _intentionallyDropped.UnionWith(droppedPackets);
                 _lastEpoch = epoch;
                 _lastBlockId = blockId;
+                // 仅在发帧完整且持发送锁时交换：重传仍持有旧图像时不得覆盖旧缓冲。
+                if (_lastWasPattern)
+                    _patternWork = _lastImageBytes;
+                else if (frame.IsPattern)
+                    _patternWork = null;
                 _lastImageBytes = image;
+                _lastWasPattern = frame.IsPattern;
                 _lastWidth = w;
                 _lastHeight = h;
                 _lastMaxChunk = maxChunk;

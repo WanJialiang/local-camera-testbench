@@ -28,4 +28,17 @@ public class ImageSourceTests
         }
         finally { File.Delete(next); }
     }
+    [TestMethod, TestCategory("Phase5"), TestCategory("Performance")]
+    public void PatternWorkBufferReusesStorageAndPreservesPixels()
+    {
+        using var log = new JsonLogger(null);
+        var source = new ImageSourceProvider("test", log);
+        var initial = source.GetNextFrame(1920, 1080, "RGB8Packed", 1, 1, false);
+        var expected = source.GetNextFrame(1920, 1080, "RGB8Packed", 2, 2, false);
+        var reused = source.GetNextFrame(1920, 1080, "RGB8Packed", 2, 2, false, initial.Bytes);
+        Assert.AreSame(initial.Bytes, reused.Bytes);
+        CollectionAssert.AreEqual(expected.Bytes, reused.Bytes);
+        var resized = source.GetNextFrame(640, 480, "Mono8", 3, 3, false, reused.Bytes);
+        Assert.AreEqual(640 * 480, resized.Bytes.Length);
+    }
 }

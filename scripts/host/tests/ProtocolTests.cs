@@ -92,4 +92,30 @@ public class ProtocolTests
             CollectionAssert.AreEqual(original, (await receiver.ReceiveAsync(timeout.Token)).Buffer);
         streamer.StopAcquisition();
     }
+    [TestMethod, TestCategory("Phase5"), TestCategory("Integration")]
+    public async Task DoubleBufferKeepsLastPacketSnapshotAcrossFrames()
+    {
+        using var logger = new JsonLogger(null);
+        using var receiver = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        using var streamer = new GvspStreamer("resend", IPAddress.Loopback,
+            new ImageSourceProvider("resend", logger), new FaultController(), logger)
+        {
+            Width = 64, Height = 64, DestIp = IPAddress.Loopback,
+            DestPort = ((IPEndPoint)receiver.Client.LocalEndPoint!).Port,
+            TriggerMode = 1, TriggerSource = 1
+        };
+        streamer.StartAcquisition();
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        for (int i = 0; i < 5; i++)
+        {
+            Assert.IsTrue(await streamer.FireHardwareTriggerAsync(streamer.SessionId));
+            var original = new List<byte[]>();
+            do { original.Add((await receiver.ReceiveAsync(timeout.Token)).Buffer); }
+            while (original[^1][4] != 2);
+            var id = BinaryPrimitives.ReadUInt16BigEndian(original[0].AsSpan(2));
+            streamer.QueueResend(id, 0, (uint)original.Count - 1);
+            foreach (var packet in original)
+                CollectionAssert.AreEqual(packet, (await receiver.ReceiveAsync(timeout.Token)).Buffer);
+        }
+    }
 }

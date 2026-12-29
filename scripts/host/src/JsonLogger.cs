@@ -16,6 +16,8 @@ public sealed class JsonLogger : IDisposable
     private readonly StreamWriter? _writer;
     private readonly Queue<LogEntry> _ring = new();
     private const int MaxRingSize = 2000;
+    private long _writeFailures;
+    public long WriteFailures => Interlocked.Read(ref _writeFailures);
 
     public string LogPath { get; }
 
@@ -68,9 +70,11 @@ public sealed class JsonLogger : IDisposable
             {
                 _writer?.WriteLine(line);
             }
-            catch
+            catch (IOException ex)
             {
-                // 避免日志挂载波动影响取流主循环
+                // 日志挂载波动可诊断，避免递归写日志或影响发送。
+                if (Interlocked.Increment(ref _writeFailures) == 1)
+                    Console.Error.WriteLine($"Log output failed: {ex.Message}");
             }
         }
     }

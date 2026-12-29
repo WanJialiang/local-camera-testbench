@@ -19,3 +19,5 @@ description: 用本机 WSL2 Alpine 端点运行标准 GigE Vision (GVCP + GVSP +
 - 触发模式：上位机连续采集（`TriggerMode=Off`）、软触发（`TriggerMode=On` + `Software`），或通过 `trigger -Camera cam1` 模拟外部硬触发脉冲（`Line0`），可直接配合 `local-plc-testbench` 联调“PLC 触发 → 相机出图 → 算法判定 → 回写结果”。
 - 故障注入：`fault -Fault timeout|disconnect|drop-packet|delay|clear`，用于测试上位机超时恢复、掉线重连与残帧兜底。
 - 联调期间保持实例运行，收尾或临时自测结束后执行 `stop`（会自动清理 WSL2 内新增的临时 IP 别名）。汇报时明确列出实际验证通过的 SDK/上位机端、图像源、帧尺寸与仍待现场确认的项目。
+
+- V1.1 采集会话严格区分自由运行、Software 与 Line0；停止后必须重新启动采集。虚拟相机管理接口提供实例标识和状态。仅在已核实实例身份且正常停止失败时使用 stop -Force。

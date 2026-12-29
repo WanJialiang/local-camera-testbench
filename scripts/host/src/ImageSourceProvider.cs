@@ -12,6 +12,7 @@ public sealed class FrameData
     public int OriginalWidth { get; init; }
     public int OriginalHeight { get; init; }
     public bool WasResized { get; init; }
+    public bool IsPattern { get; init; }
 }
 
 public sealed class ImageSourceProvider
@@ -149,7 +150,7 @@ public sealed class ImageSourceProvider
         return allowAutoResize ? (prepared.Width, prepared.Height) : (null, null);
     }
 
-    public FrameData GetNextFrame(int width, int height, string pixelFormat, ushort blockId, long frameNo, bool isLocked)
+    public FrameData GetNextFrame(int width, int height, string pixelFormat, ushort blockId, long frameNo, bool isLocked, byte[]? patternBuffer = null)
     {
         string? fileToLoad = null;
         string mode;
@@ -196,7 +197,7 @@ public sealed class ImageSourceProvider
             return data;
         }
 
-        var pattern = GeneratePattern(width, height, pixelFormat, blockId, frameNo);
+        var pattern = GeneratePattern(width, height, pixelFormat, blockId, frameNo, patternBuffer);
         lock (_sync) { _lastSource = $"pattern#{blockId}"; }
         return new FrameData
         {
@@ -204,7 +205,8 @@ public sealed class ImageSourceProvider
             SourceLabel = $"pattern#{blockId}",
             OriginalWidth = width,
             OriginalHeight = height,
-            WasResized = false
+            WasResized = false,
+            IsPattern = true
         };
     }
 
@@ -317,10 +319,11 @@ public sealed class ImageSourceProvider
         _cacheOrder.AddFirst(key);
     }
 
-    private static byte[] GeneratePattern(int w, int h, string pixelFormat, ushort blockId, long frameNo)
+    private static byte[] GeneratePattern(int w, int h, string pixelFormat, ushort blockId, long frameNo, byte[]? reusable)
     {
         var bpp = ProtocolConstants.BytesPerPixel(pixelFormat);
-        var buf = new byte[w * h * bpp];
+        var size = w * h * bpp;
+        var buf = reusable?.Length == size ? reusable : new byte[size];
         var stripeX = (int)((frameNo * 32) % w);
         var gradOffset = (int)((frameNo * 7) & 0xFF);
         var cx = w / 2;
