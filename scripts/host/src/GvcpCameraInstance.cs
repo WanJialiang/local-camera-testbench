@@ -390,7 +390,16 @@ public sealed class GvcpCameraInstance : IDisposable
                     var blockId = BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(10, 2));
                     var firstPkt = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(12, 4)) & 0x00FFFFFFu;
                     var lastPkt = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(16, 4)) & 0x00FFFFFFu;
-                    if (IsController(remote)) _streamer.QueueResend(blockId, firstPkt, lastPkt);
+                    // VisionPro 实测使用第三个 UDP 端口请求重传。仅控制者主机或当前流接收主机可请求，
+                    // 发送端始终向已配置的流目标发送，且不授予额外寄存器写权限。
+                    if (_ccp != 0 && (remote.Address.Equals(_controllerEndpoint?.Address) ||
+                        remote.Address.Equals(_streamer.DestIp)))
+                    {
+                        _log.Info("GVCP", $"Resend request remote={remote} block={blockId} range={firstPkt}..{lastPkt}", Id);
+                        _streamer.QueueResend(blockId, firstPkt, lastPkt);
+                    }
+                    else
+                        _log.Warn("GVCP", $"Resend denied remote={remote}, controller={_controllerEndpoint}, stream={_streamer.DestIp}:{_streamer.DestPort}", Id);
                 }
                 break;
         }
@@ -476,7 +485,8 @@ public sealed class GvcpCameraInstance : IDisposable
             if (!CanChangePayload() &&
                 (address is 0x00010000 or 0x00010004 or 0x00010010 ||
                  _streamer.IsAcquiring && address is 0x00010018 or 0x00010024 or 0x00010028 or 0x00010070 or 0x0D00 or 0x0D18) &&
-                value != ReadRegister(address))
+                value != ReadRegister(address) &&
+                !(address == 0x0D00 && value == 0 && _streamer.AcquisitionState == "Stopping"))
             {
                 SendAck(remote, AckWriteReg, reqId, [], 0x8006);
                 return;
@@ -594,6 +604,8 @@ public sealed class GvcpCameraInstance : IDisposable
                 break;
 
             case 0x0D00:
+                if ((val & 0xFFFF) == 0 && _streamer.AcquisitionState == "Stopping")
+                    _streamer.StopAcquisition(abort: true);
                 _regs[addr] = val & 0xFFFF;
                 _streamer.DestPort = (int)(val & 0xFFFF);
                 break;

@@ -118,4 +118,116 @@ public class ProtocolTests
                 CollectionAssert.AreEqual(packet, (await receiver.ReceiveAsync(timeout.Token)).Buffer);
         }
     }
+    [TestMethod, TestCategory("Phase3")]
+    public async Task SingleFrameReservesExactlyOneTrigger()
+    {
+        using var logger = new JsonLogger(null);
+        var faults = new FaultController();
+        using var receiver = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        using var streamer = new GvspStreamer("single", IPAddress.Loopback,
+            new ImageSourceProvider("single", logger), faults, logger)
+        {
+            Width = 64, Height = 64, DestIp = IPAddress.Loopback,
+            DestPort = ((IPEndPoint)receiver.Client.LocalEndPoint!).Port, TriggerMode = 1,
+            TriggerSource = 1, AcquisitionMode = ProtocolConstants.AcqModeSingleFrame
+        };
+        faults.Apply(new FaultRequest { Fault = "delay", Count = 1, Ms = 100 });
+        streamer.StartAcquisition();
+        var session = streamer.SessionId;
+        var first = streamer.FireHardwareTriggerAsync(session);
+        Assert.IsFalse(await streamer.FireHardwareTriggerAsync(session));
+        Assert.IsTrue(await first);
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        while (streamer.IsAcquiring) await Task.Delay(5, limit.Token);
+        Assert.AreEqual(1L, streamer.FramesAcquired);
+        Assert.AreEqual(1L, streamer.FramesSent);
+    }
+
+    [TestMethod, TestCategory("Phase3"), TestCategory("Integration")]
+    public async Task MultiFrameFreeRunStopsAtConfiguredCount()
+    {
+        using var logger = new JsonLogger(null);
+        using var receiver = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        using var streamer = new GvspStreamer("multi", IPAddress.Loopback,
+            new ImageSourceProvider("multi", logger), new FaultController(), logger)
+        {
+            Width = 64, Height = 64, DestIp = IPAddress.Loopback,
+            DestPort = ((IPEndPoint)receiver.Client.LocalEndPoint!).Port, FrameRate = 120,
+            AcquisitionMode = ProtocolConstants.AcqModeMultiFrame, AcquisitionFrameCount = 10
+        };
+        streamer.StartAcquisition();
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        int trailers = 0;
+        while (trailers < 10)
+        {
+            var packet = (await receiver.ReceiveAsync(limit.Token)).Buffer;
+            if (packet[4] == 2) trailers++;
+        }
+        while (streamer.IsAcquiring) await Task.Delay(5, limit.Token);
+        Assert.AreEqual(10L, streamer.FramesSent);
+    }
+
+    [TestMethod, TestCategory("Phase3"), TestCategory("Integration")]
+    public async Task PacketDelayChangesTransmissionDuration()
+    {
+        using var logger = new JsonLogger(null);
+        using var receiver = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        using var streamer = new GvspStreamer("delay", IPAddress.Loopback,
+            new ImageSourceProvider("delay", logger), new FaultController(), logger)
+        {
+            Width = 640, Height = 480, DestIp = IPAddress.Loopback,
+            DestPort = ((IPEndPoint)receiver.Client.LocalEndPoint!).Port,
+            TriggerMode = 1, TriggerSource = 1, PacketDelay = 0
+        };
+        streamer.StartAcquisition();
+        var session = streamer.SessionId;
+        Assert.IsTrue(await streamer.FireHardwareTriggerAsync(session));
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+        async Task<double> Measure(uint ticks)
+        {
+            streamer.PacketDelay = ticks;
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            Assert.IsTrue(await streamer.FireHardwareTriggerAsync(session).WaitAsync(limit.Token));
+            return clock.Elapsed.TotalMilliseconds;
+        }
+        var fast = await Measure(0);
+        var slow = await Measure(300000);
+        Assert.IsTrue(slow > fast + 25, $"fast={fast:F1}ms slow={slow:F1}ms");
+    }
+    [TestMethod, TestCategory("Phase3"), TestCategory("Integration")]
+    public async Task NewStreamDestinationStartsNewBlockSequence()
+    {
+        using var logger = new JsonLogger(null);
+        using var first = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        using var second = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        using var streamer = new GvspStreamer("stream-switch", IPAddress.Loopback,
+            new ImageSourceProvider("stream-switch", logger), new FaultController(), logger)
+        {
+            Width = 64, Height = 64, DestIp = IPAddress.Loopback,
+            DestPort = ((IPEndPoint)first.Client.LocalEndPoint!).Port, TriggerMode = 1, TriggerSource = 1
+        };
+        async Task<ushort> ReceiveBlock(UdpClient receiver)
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            ushort block = 0;
+            while (true)
+            {
+                var packet = (await receiver.ReceiveAsync(timeout.Token)).Buffer;
+                if (packet[4] == 1) block = BinaryPrimitives.ReadUInt16BigEndian(packet.AsSpan(2));
+                if (packet[4] == 2) return block;
+            }
+        }
+        streamer.StartAcquisition();
+        Assert.IsTrue(await streamer.FireHardwareTriggerAsync(streamer.SessionId));
+        Assert.AreEqual((ushort)1, await ReceiveBlock(first));
+        Assert.IsTrue(await streamer.FireHardwareTriggerAsync(streamer.SessionId));
+        Assert.AreEqual((ushort)2, await ReceiveBlock(first));
+        streamer.StopAcquisition();
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        while (streamer.IsAcquiring) await Task.Delay(5, limit.Token);
+        streamer.DestPort = ((IPEndPoint)second.Client.LocalEndPoint!).Port;
+        streamer.StartAcquisition();
+        Assert.IsTrue(await streamer.FireHardwareTriggerAsync(streamer.SessionId));
+        Assert.AreEqual((ushort)1, await ReceiveBlock(second));
+    }
 }

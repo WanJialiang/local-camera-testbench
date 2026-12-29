@@ -28,3 +28,12 @@
   - 3840x2160 RGB8Packed: 24883460 vs 1659119
 - Buffer benchmark includes two initial allocations, does not measure actual network throughput.
 - All 18 automated tests passed. Final candidate SDK smoke, deployment and endurance pending.
+
+## Final validation before destination compatibility correction
+
+- 30 minutes MVS dual-camera alternating capture: 18054 frames each; five RGB sequence gaps and none in Mono8, no SDK abort. Workset stabilized near 96 MB; CPU about 15% of one core.
+- Independent 5-minute MVS receivers: Mono8 3004 and RGB8 3007 frames, zero sequence gaps and zero thrown frames. MVS reported retransmission requests/received 2/2 and 6/6. Alternating read pattern and independent producer rates likely explain the sequence gaps, but the long test did not gather SDK net-loss counters.
+- Baseline 30s alternating MVS: 301 frames each; optimized first 30s: 302 each.
+- 21 tests passed, MVS software MultiFrame delivered ten frames, HALCON software trigger delivered one, CLI Line0 delivered all 60 at 200ms.
+- RGB SDK sequential test revealed VisionPro requires fresh transport BlockID after a new stream destination and uses a separate resend socket. Candidate with destination generation, new-stream BlockID and sender-host resend allowance passed RGB open/grab/close across all three SDKs.
+- Final production correction keeps the steady-state streaming loop and buffer behavior unchanged; repeat targeted test and smoke before deployment.

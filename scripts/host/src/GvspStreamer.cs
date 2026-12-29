@@ -27,6 +27,7 @@ public sealed class GvspStreamer : IDisposable
     private readonly Channel<Action> _controlPackets = Channel.CreateBounded<Action>(16);
     private readonly Task _controlWorker;
     private ushort _blockId = 1;
+    private bool _resetBlockOnStart;
     private long _frameCounter;
     private long _framesSent;
     private long _framesAcquired;
@@ -58,8 +59,36 @@ public sealed class GvspStreamer : IDisposable
     public uint TriggerSource { get; set; }   // 0=Software, 1=Line0
     public uint AcquisitionMode { get; set; } = ProtocolConstants.AcqModeContinuous; // 0=Single, 1=Multi, 2=Continuous
     public bool IsLocked { get; set; }
-    public IPAddress? DestIp { get; set; }
-    public int DestPort { get; set; }
+    private IPAddress? _destIp;
+    private int _destPort;
+    public IPAddress? DestIp
+    {
+        get { lock (_sync) return _destIp; }
+        set
+        {
+            lock (_sync)
+            {
+                if (Equals(_destIp, value)) return;
+                _destIp = value;
+                _resetBlockOnStart = true;
+                Interlocked.Increment(ref _streamEpoch);
+            }
+        }
+    }
+    public int DestPort
+    {
+        get { lock (_sync) return _destPort; }
+        set
+        {
+            lock (_sync)
+            {
+                if (_destPort == value) return;
+                _destPort = value;
+                _resetBlockOnStart = true;
+                Interlocked.Increment(ref _streamEpoch);
+            }
+        }
+    }
     public bool IsAcquiring { get { lock (_sync) return _session != null; } }
     public long SessionId { get { lock (_sync) return _session?.Id ?? 0; } }
     public string AcquisitionState
@@ -95,6 +124,12 @@ public sealed class GvspStreamer : IDisposable
             if (_disposed || _session != null) return;
             _faulted = false;
             Interlocked.Increment(ref _streamEpoch);
+            // 新流目标对应新的传输接收上下文；VisionPro 重新打开时从 BlockID 1 开始等待。
+            if (_resetBlockOnStart)
+            {
+                _blockId = 1;
+                _resetBlockOnStart = false;
+            }
             var budget = AcquisitionMode switch
             {
                 ProtocolConstants.AcqModeSingleFrame => 1L,
@@ -193,7 +228,11 @@ public sealed class GvspStreamer : IDisposable
         var resent = 0;
         lock (_txSync)
         {
-            if (epoch != Interlocked.Read(ref _streamEpoch) || epoch != _lastEpoch || blockId != _lastBlockId || _lastImageBytes is null || _lastMaxChunk <= 0) return 0;
+            if (epoch != Interlocked.Read(ref _streamEpoch) || epoch != _lastEpoch || blockId != _lastBlockId || _lastImageBytes is null || _lastMaxChunk <= 0)
+            {
+                _log.Info("GVSP", $"Resend cache miss request block={blockId} epoch={epoch}, last block={_lastBlockId} epoch={_lastEpoch}, current epoch={Interlocked.Read(ref _streamEpoch)}", _cameraId);
+                return 0;
+            }
             var image = _lastImageBytes;
             var maxChunk = _lastMaxChunk;
             var trailerPid = _lastTrailerPacketId;
@@ -304,7 +343,7 @@ public sealed class GvspStreamer : IDisposable
     {
         var ct = session.Stop.Token;
         var abort = session.Abort.Token;
-        var epoch = Interlocked.Read(ref _streamEpoch);
+        long epoch;
         if (ct.IsCancellationRequested) return false;
 
         if (_faults.IsDisconnected())
@@ -344,6 +383,7 @@ public sealed class GvspStreamer : IDisposable
                 return false;
             }
             dest = new IPEndPoint(DestIp, DestPort);
+            epoch = Interlocked.Read(ref _streamEpoch);
             w = Width;
             h = Height;
             fmt = PixelFormat;
@@ -382,7 +422,7 @@ public sealed class GvspStreamer : IDisposable
 
             lock (_txSync)
             {
-                if (ct.IsCancellationRequested) return false;
+                if (ct.IsCancellationRequested || epoch != Interlocked.Read(ref _streamEpoch)) return false;
                 EnsureSendBuffer(Math.Max(44, 8 + maxChunk));
                 HashSet<uint>? droppedPackets = dropCount > 0 ? new() : null;
 
