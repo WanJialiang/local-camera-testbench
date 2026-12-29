@@ -217,7 +217,7 @@ if ($Action -eq 'start') {
                 }
             }
         }
-        $cfgObj.adminPort = $AdminPort
+        $cfgObj | Add-Member -NotePropertyName 'adminPort' -NotePropertyValue $AdminPort -Force
         $effectiveCfgWin = Join-Path $runDir 'config.json'
         $cfgObj | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $effectiveCfgWin -Encoding UTF8
     } elseif ($Image -or $Path -or $Folder -or $Paths) {
@@ -258,23 +258,44 @@ if ($Action -eq 'start') {
     } else {
         $defaultCfg = Join-Path (Split-Path -Parent $PSScriptRoot) 'assets/cam-mono-default.json'
         $cfgObj = Get-Content -LiteralPath $defaultCfg -Raw -Encoding UTF8 | ConvertFrom-Json
-        $cfgObj.adminPort = $AdminPort
-        if ($PSBoundParameters.ContainsKey('Width')) { $cfgObj.cameras[0].width = $Width }
-        if ($PSBoundParameters.ContainsKey('Height')) { $cfgObj.cameras[0].height = $Height }
-        if ($PSBoundParameters.ContainsKey('PixelFormat')) { $cfgObj.cameras[0].pixelFormat = $PixelFormat }
-        if ($PSBoundParameters.ContainsKey('Fps')) { $cfgObj.cameras[0].fps = $Fps }
+        $cfgObj | Add-Member -NotePropertyName 'adminPort' -NotePropertyValue $AdminPort -Force
+        $cam0 = $cfgObj.cameras[0]
+        if ($PSBoundParameters.ContainsKey('Camera')) { $cam0 | Add-Member -NotePropertyName 'id' -NotePropertyValue $Camera -Force }
+        if ($PSBoundParameters.ContainsKey('UserDefinedName')) { $cam0 | Add-Member -NotePropertyName 'userDefinedName' -NotePropertyValue $UserDefinedName -Force }
+        if ($PSBoundParameters.ContainsKey('SerialNumber')) { $cam0 | Add-Member -NotePropertyName 'serialNumber' -NotePropertyValue $SerialNumber -Force }
+        if ($PSBoundParameters.ContainsKey('ModelName')) { $cam0 | Add-Member -NotePropertyName 'modelName' -NotePropertyValue $ModelName -Force }
+        if ($PSBoundParameters.ContainsKey('Width')) { $cam0 | Add-Member -NotePropertyName 'width' -NotePropertyValue $Width -Force }
+        if ($PSBoundParameters.ContainsKey('Height')) { $cam0 | Add-Member -NotePropertyName 'height' -NotePropertyValue $Height -Force }
+        if ($PSBoundParameters.ContainsKey('PixelFormat')) { $cam0 | Add-Member -NotePropertyName 'pixelFormat' -NotePropertyValue $PixelFormat -Force }
+        if ($PSBoundParameters.ContainsKey('Fps')) { $cam0 | Add-Member -NotePropertyName 'fps' -NotePropertyValue $Fps -Force }
+        if ($PSBoundParameters.ContainsKey('TriggerMode')) { $cam0 | Add-Member -NotePropertyName 'triggerMode' -NotePropertyValue $TriggerMode -Force }
+        if ($PSBoundParameters.ContainsKey('TriggerSource')) { $cam0 | Add-Member -NotePropertyName 'triggerSource' -NotePropertyValue $TriggerSource -Force }
+        if ($PSBoundParameters.ContainsKey('ExposureUs')) { $cam0 | Add-Member -NotePropertyName 'exposureUs' -NotePropertyValue $ExposureUs -Force }
+        if ($PSBoundParameters.ContainsKey('Gain')) { $cam0 | Add-Member -NotePropertyName 'gain' -NotePropertyValue $Gain -Force }
+        if ($PSBoundParameters.ContainsKey('ResizeMode') -and $cam0.source) { $cam0.source | Add-Member -NotePropertyName 'resizeMode' -NotePropertyValue $ResizeMode -Force }
         $effectiveCfgWin = Join-Path $runDir 'config.json'
         $cfgObj | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $effectiveCfgWin -Encoding UTF8
     }
 
     $hostBinWsl = ConvertTo-WslPath -InputPath $HostBinaryWin -Kind 'file'
     $cfgFileWsl = ConvertTo-WslPath -InputPath $effectiveCfgWin -Kind 'file'
-    $hostSize = (Get-Item -LiteralPath $HostBinaryWin).Length
-
-    $stageCmd = "mkdir -p '$WslBinDir' && if [ ! -f '$WslBinPath' ] || [ `$(stat -c %s '$WslBinPath' 2>/dev/null || echo 0) -ne $hostSize ]; then cp '$hostBinWsl' '$WslBinPath' && chmod +x '$WslBinPath'; fi"
-    & wsl.exe -d $DistroName -u root -- sh -c $stageCmd
+    $hostSha = (Get-FileHash -LiteralPath $HostBinaryWin -Algorithm SHA256).Hash.ToLowerInvariant()
+    # 直接调用 Linux 命令并校验 SHA-256，避免 sh -c 引号注入及等长重编译漏更新
+    & wsl.exe -d $DistroName -u root -- mkdir -p $WslBinDir
     if ($LASTEXITCODE -ne 0) {
-        throw "Failed to stage VirtualCameraHost into WSL2 $DistroName."
+        throw "Failed to create $WslBinDir in WSL2 $DistroName."
+    }
+    $curShaLine = (& wsl.exe -d $DistroName -u root -- sha256sum $WslBinPath 2>$null) -join ''
+    $curSha = if ($curShaLine -match '^([0-9a-fA-F]{64})\b') { $Matches[1].ToLowerInvariant() } else { '' }
+    if ($curSha -ne $hostSha) {
+        & wsl.exe -d $DistroName -u root -- cp $hostBinWsl $WslBinPath
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to copy VirtualCameraHost into WSL2 $DistroName."
+        }
+        & wsl.exe -d $DistroName -u root -- chmod +x $WslBinPath
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to chmod VirtualCameraHost in WSL2 $DistroName."
+        }
     }
 
     # 用隐藏的 wsl.exe 前台会话承载宿主进程，避免 WSL2 空闲自动关机并保持管理端口常驻
@@ -340,7 +361,8 @@ if ($Action -eq 'load') {
 }
 
 if ($Action -eq 'trigger') {
-    Write-JsonOut (Invoke-AdminApi -Method POST -Route "/cameras/$Camera/trigger" -Body ([ordered]@{ count = $Count; intervalMs = $IntervalMs }))
+    $trigTimeout = [Math]::Max(15, [int][Math]::Ceiling(($Count * [Math]::Max($IntervalMs, 100)) / 1000.0) + 15)
+    Write-JsonOut (Invoke-AdminApi -Method POST -Route "/cameras/$Camera/trigger" -Body ([ordered]@{ count = $Count; intervalMs = $IntervalMs }) -TimeoutSec $trigTimeout)
     exit 0
 }
 

@@ -46,6 +46,7 @@ public sealed class GvcpCameraInstance : IDisposable
 
     public string Id => _cfg.Id;
     public IPAddress Ip => _ip;
+    public string MacString => FormatMac(_macBytes);
     public bool IsAlias { get; }
 
     public GvcpCameraInstance(CameraConfig cfg, IPAddress ip, IPAddress mask, byte[] macBytes, bool isAlias, int gvcpPort, JsonLogger log)
@@ -209,25 +210,40 @@ public sealed class GvcpCameraInstance : IDisposable
         _log.Info("CAM", $"Updated config: {_streamer.Width}x{_streamer.Height} {_streamer.PixelFormat} fps={_streamer.FrameRate:F2} trig={(_streamer.TriggerMode == 1 ? "On" : "Off")}/{(_streamer.TriggerSource == 1 ? "Line0" : "Software")}", _cfg.Id);
     }
 
-    public int Trigger(int count, int intervalMs)
+    public async Task<int> TriggerAsync(int count, int intervalMs, CancellationToken ct = default)
     {
         var fired = 0;
         var n = Math.Clamp(count, 1, 1000);
-        for (int i = 0; i < n; i++)
+        for (int i = 0; i < n && !ct.IsCancellationRequested; i++)
         {
             if (_streamer.FireHardwareTrigger()) fired++;
-            if (i + 1 < n && intervalMs > 0) Thread.Sleep(intervalMs);
+            if (i + 1 < n && intervalMs > 0)
+            {
+                try { await Task.Delay(intervalMs, ct); }
+                catch (OperationCanceledException) { break; }
+            }
         }
         return fired;
     }
 
     public void ApplyFault(FaultRequest req)
     {
-        _faults.Apply(req);
-        if (_faults.IsDisconnected())
+        bool disconnected;
+        lock (_handleLock)
         {
-            _ccp = 0;
-            _controllerIp = null;
+            _faults.Apply(req);
+            disconnected = _faults.IsDisconnected();
+            if (disconnected)
+            {
+                _ccp = 0;
+                _controllerIp = null;
+                _regs[0x0001003C] = 0;
+                _streamer.IsLocked = false;
+            }
+        }
+        if (disconnected)
+        {
+            _streamer.StopAcquisition();
         }
         _log.Warn("FAULT", $"Applied fault={req.Fault} count={req.Count} ms={req.Ms}", _cfg.Id);
     }

@@ -14,6 +14,7 @@ public sealed class CameraManager : IDisposable
     private readonly Dictionary<string, GvcpCameraInstance> _cameras = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _addedAliases = new(StringComparer.OrdinalIgnoreCase);
     private readonly CancellationTokenSource _cts = new();
+    private int _macNonce;
 
     private readonly UdpClient? _bcastUdp;
     private readonly Task? _bcastTask;
@@ -77,10 +78,22 @@ public sealed class CameraManager : IDisposable
                 _addedAliases.Add(ip.ToString());
             }
 
-            var mac = ResolveMacLocked(cfg.Mac, _cameras.Count);
-            var instance = new GvcpCameraInstance(cfg, ip, SubnetMask, mac, isAlias, GvcpPort, _log);
-            _cameras[cfg.Id] = instance;
-            return instance.GetStatus();
+            var mac = ResolveMacLocked(cfg.Mac);
+            try
+            {
+                var instance = new GvcpCameraInstance(cfg, ip, SubnetMask, mac, isAlias, GvcpPort, _log);
+                _cameras[cfg.Id] = instance;
+                return instance.GetStatus();
+            }
+            catch
+            {
+                if (isAlias && OperatingSystem.IsLinux())
+                {
+                    TryRunIp($"addr del {ip}/{PrefixLength} dev {InterfaceName}");
+                    _addedAliases.Remove(ip.ToString());
+                }
+                throw;
+            }
         }
     }
 
@@ -150,25 +163,43 @@ public sealed class CameraManager : IDisposable
         throw new InvalidOperationException("No free IP address available in subnet for virtual camera.");
     }
 
-    private byte[] ResolveMacLocked(string? requested, int index)
+    private byte[] ResolveMacLocked(string? requested)
     {
+        var usedMacs = _cameras.Values.Select(c => c.MacString).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (!string.IsNullOrWhiteSpace(requested))
         {
             var parts = requested.Split([':', '-'], StringSplitOptions.RemoveEmptyEntries);
             if (parts.Length == 6)
             {
-                return parts.Select(p => Convert.ToByte(p, 16)).ToArray();
+                var parsed = parts.Select(p => Convert.ToByte(p, 16)).ToArray();
+                var parsedStr = BitConverter.ToString(parsed).Replace('-', ':');
+                if (usedMacs.Contains(parsedStr))
+                    throw new InvalidOperationException($"MAC '{parsedStr}' already in use by another camera.");
+                return parsed;
             }
         }
 
-        var mac = (byte[])BaseMac.Clone();
-        if (index > 0)
+        // 第一台相机复用 eth0 主 MAC，后续使用单调递增序号生成不冲突的本地管理单播 MAC
+        var baseMacStr = BitConverter.ToString(BaseMac).Replace('-', ':');
+        if (!usedMacs.Contains(baseMacStr))
         {
-            mac[5] = (byte)((mac[5] + index) & 0xFF);
-            // 置为本地管理单播 MAC 位（保持与 eth0 同网段区分）
-            mac[0] = (byte)((mac[0] | 0x02) & 0xFE);
+            return (byte[])BaseMac.Clone();
         }
-        return mac;
+
+        for (int attempt = 0; attempt < 65535; attempt++)
+        {
+            _macNonce++;
+            var mac = (byte[])BaseMac.Clone();
+            mac[0] = (byte)((mac[0] | 0x02) & 0xFE);
+            mac[4] = (byte)((mac[4] + ((_macNonce >> 8) & 0xFF)) & 0xFF);
+            mac[5] = (byte)((mac[5] + (_macNonce & 0xFF)) & 0xFF);
+            var macStr = BitConverter.ToString(mac).Replace('-', ':');
+            if (!usedMacs.Contains(macStr))
+            {
+                return mac;
+            }
+        }
+        throw new InvalidOperationException("No free MAC address available for virtual camera.");
     }
 
     private async Task BroadcastReceiveLoopAsync(CancellationToken ct)

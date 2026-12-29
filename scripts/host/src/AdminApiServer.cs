@@ -116,7 +116,7 @@ public sealed class AdminApiServer : IDisposable
 
                     case "trigger":
                         var trig = await ReadJsonAsync<TriggerRequest>(req) ?? new TriggerRequest();
-                        var fired = cam.Trigger(trig.Count, trig.IntervalMs);
+                        var fired = await cam.TriggerAsync(trig.Count, trig.IntervalMs, _cts.Token);
                         await WriteJsonAsync(resp, 200, new { ok = true, camera = camId, fired, status = cam.GetStatus() });
                         return;
 
