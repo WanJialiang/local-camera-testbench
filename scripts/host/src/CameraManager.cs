@@ -11,6 +11,9 @@ public sealed class CameraManager : IDisposable
     private const int GvcpPort = 3956;
     private readonly JsonLogger _log;
     private readonly object _sync = new();
+    // 增删与关闭串行，查询不等待 Linux 命令或资源释放。
+    private readonly object _lifecycle = new();
+    private bool _disposed;
     private readonly Dictionary<string, GvcpCameraInstance> _cameras = new(StringComparer.OrdinalIgnoreCase);
     private readonly HashSet<string> _addedAliases = new(StringComparer.OrdinalIgnoreCase);
     private readonly CancellationTokenSource _cts = new();
@@ -60,38 +63,43 @@ public sealed class CameraManager : IDisposable
     public CameraStatus AddCamera(CameraConfig cfg)
     {
         ProtocolConstants.ValidateCameraConfig(cfg);
-        lock (_sync)
+        lock (_lifecycle)
         {
-            if (_cameras.ContainsKey(cfg.Id))
-                throw new InvalidOperationException($"Camera '{cfg.Id}' already exists.");
-            if (_cameras.Values.Any(c => string.Equals(c.GetStatus().SerialNumber, cfg.SerialNumber, StringComparison.OrdinalIgnoreCase)))
-                throw new InvalidOperationException($"Serial number '{cfg.SerialNumber}' already in use.");
-
-            var (ip, isAlias) = AllocateIpLocked(cfg.Ip);
-            if (_cameras.Values.Any(c => c.Ip.Equals(ip)))
-                throw new InvalidOperationException($"IP '{ip}' already in use by another camera.");
-
-            if (isAlias && OperatingSystem.IsLinux())
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            IPAddress ip;
+            bool isAlias;
+            byte[] mac;
+            lock (_sync)
             {
-                if (!TryRunIp($"addr replace {ip}/{PrefixLength} dev {InterfaceName}"))
-                    throw new InvalidOperationException($"Failed to add IP alias {ip}/{PrefixLength} on {InterfaceName}.");
-                _addedAliases.Add(ip.ToString());
+                if (_cameras.ContainsKey(cfg.Id))
+                    throw new InvalidOperationException($"Camera '{cfg.Id}' already exists.");
+                if (_cameras.Values.Any(c => string.Equals(c.SerialNumber, cfg.SerialNumber, StringComparison.OrdinalIgnoreCase)))
+                    throw new InvalidOperationException($"Serial number '{cfg.SerialNumber}' already in use.");
+                (ip, isAlias) = AllocateIpLocked(cfg.Ip);
+                if (_cameras.Values.Any(c => c.Ip.Equals(ip)) || _addedAliases.Contains(ip.ToString()))
+                    throw new InvalidOperationException($"IP '{ip}' already allocated.");
+                mac = ResolveMacLocked(cfg.Mac);
             }
 
-            var mac = ResolveMacLocked(cfg.Mac);
+            bool ownedAlias = false;
             try
             {
-                var instance = new GvcpCameraInstance(cfg, ip, SubnetMask, mac, isAlias, GvcpPort, _log);
-                _cameras[cfg.Id] = instance;
+                if (isAlias && OperatingSystem.IsLinux())
+                {
+                    // add 不覆盖系统已有地址；只有成功创建的别名才由本实例回收。
+                    if (!TryRunIp($"addr add {ip}/{PrefixLength} dev {InterfaceName}"))
+                        throw new InvalidOperationException($"Failed to add IP alias {ip}/{PrefixLength}.");
+                    ownedAlias = true;
+                    _addedAliases.Add(ip.ToString());
+                }
+                var instance = new GvcpCameraInstance(cfg, ip, SubnetMask, mac, ownedAlias, GvcpPort, _log);
+                lock (_sync) _cameras.Add(cfg.Id, instance);
                 return instance.GetStatus();
             }
             catch
             {
-                if (isAlias && OperatingSystem.IsLinux())
-                {
-                    TryRunIp($"addr del {ip}/{PrefixLength} dev {InterfaceName}");
+                if (ownedAlias && TryRunIp($"addr del {ip}/{PrefixLength} dev {InterfaceName}"))
                     _addedAliases.Remove(ip.ToString());
-                }
                 throw;
             }
         }
@@ -99,20 +107,24 @@ public sealed class CameraManager : IDisposable
 
     public bool RemoveCamera(string id)
     {
-        GvcpCameraInstance? removed;
-        lock (_sync)
+        lock (_lifecycle)
         {
-            if (!_cameras.Remove(id, out removed)) return false;
+            GvcpCameraInstance? removed;
+            lock (_sync)
+            {
+                if (!_cameras.Remove(id, out removed)) return false;
+            }
+            removed.Dispose();
+            if (removed.IsAlias)
+            {
+                var ip = removed.Ip.ToString();
+                if (!TryRunIp($"addr del {ip}/{PrefixLength} dev {InterfaceName}"))
+                    throw new InvalidOperationException($"Failed to remove owned alias {ip}.");
+                _addedAliases.Remove(ip);
+            }
+            _log.Info("CAM", $"Removed camera '{id}'", id);
+            return true;
         }
-        removed.Dispose();
-        if (removed.IsAlias && OperatingSystem.IsLinux())
-        {
-            var ipStr = removed.Ip.ToString();
-            TryRunIp($"addr del {ipStr}/{PrefixLength} dev {InterfaceName}");
-            lock (_sync) _addedAliases.Remove(ipStr);
-        }
-        _log.Info("CAM", $"Removed camera '{id}'", id);
-        return true;
     }
 
     public GvcpCameraInstance GetCamera(string id)
@@ -127,10 +139,9 @@ public sealed class CameraManager : IDisposable
 
     public List<CameraStatus> ListStatuses()
     {
-        lock (_sync)
-        {
-            return _cameras.Values.Select(c => c.GetStatus()).ToList();
-        }
+        List<GvcpCameraInstance> snapshot;
+        lock (_sync) snapshot = _cameras.Values.ToList();
+        return snapshot.Select(c => c.GetStatus()).ToList();
     }
 
     private (IPAddress Ip, bool IsAlias) AllocateIpLocked(string? requested)
@@ -138,6 +149,7 @@ public sealed class CameraManager : IDisposable
         if (!string.IsNullOrWhiteSpace(requested) && !string.Equals(requested, "auto", StringComparison.OrdinalIgnoreCase))
         {
             var parsed = IPAddress.Parse(requested.Trim());
+            if (parsed.AddressFamily != AddressFamily.InterNetwork) throw new ArgumentException("Camera IP must be IPv4.");
             return (parsed, !parsed.Equals(PrimaryIp));
         }
 
@@ -148,6 +160,10 @@ public sealed class CameraManager : IDisposable
         }
 
         var used = _cameras.Values.Select(c => IpToUInt32(c.Ip)).ToHashSet();
+        foreach (var alias in _addedAliases) used.Add(IpToUInt32(IPAddress.Parse(alias)));
+        foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
+            foreach (var address in adapter.GetIPProperties().UnicastAddresses)
+                if (address.Address.AddressFamily == AddressFamily.InterNetwork) used.Add(IpToUInt32(address.Address));
         var mask = IpToUInt32(SubnetMask);
         var net = IpToUInt32(PrimaryIp) & mask;
         var bcast = net | ~mask;
@@ -169,14 +185,16 @@ public sealed class CameraManager : IDisposable
         if (!string.IsNullOrWhiteSpace(requested))
         {
             var parts = requested.Split([':', '-'], StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length == 6)
+            if (parts.Length == 6 && parts.All(p => p.Length == 2 && byte.TryParse(p, System.Globalization.NumberStyles.HexNumber, null, out _)))
             {
                 var parsed = parts.Select(p => Convert.ToByte(p, 16)).ToArray();
+                if ((parsed[0] & 1) != 0 || parsed.All(b => b == 0)) throw new ArgumentException("MAC must be nonzero unicast.");
                 var parsedStr = BitConverter.ToString(parsed).Replace('-', ':');
                 if (usedMacs.Contains(parsedStr))
                     throw new InvalidOperationException($"MAC '{parsedStr}' already in use by another camera.");
                 return parsed;
             }
+            throw new ArgumentException("Invalid MAC address.");
         }
 
         // 第一台相机复用 eth0 主 MAC，后续使用单调递增序号生成不冲突的本地管理单播 MAC
@@ -300,27 +318,32 @@ public sealed class CameraManager : IDisposable
 
     public void Dispose()
     {
-        _cts.Cancel();
-        _bcastUdp?.Dispose();
-        try { _bcastTask?.Wait(300); } catch { }
+        lock (_lifecycle)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _cts.Cancel();
+            _bcastUdp?.Dispose();
+            try { _bcastTask?.Wait(300); } catch { }
 
-        List<GvcpCameraInstance> cams;
-        List<string> aliases;
-        lock (_sync)
-        {
-            cams = _cameras.Values.ToList();
-            _cameras.Clear();
-            aliases = _addedAliases.ToList();
-            _addedAliases.Clear();
-        }
-        foreach (var cam in cams) cam.Dispose();
-        if (OperatingSystem.IsLinux())
-        {
-            foreach (var ip in aliases)
+            List<GvcpCameraInstance> cams;
+            List<string> aliases;
+            lock (_sync)
             {
-                TryRunIp($"addr del {ip}/{PrefixLength} dev {InterfaceName}");
+                cams = _cameras.Values.ToList();
+                _cameras.Clear();
+                aliases = _addedAliases.ToList();
+                _addedAliases.Clear();
             }
+            foreach (var cam in cams) cam.Dispose();
+            if (OperatingSystem.IsLinux())
+            {
+                foreach (var ip in aliases)
+                {
+                    TryRunIp($"addr del {ip}/{PrefixLength} dev {InterfaceName}");
+                }
+            }
+            _cts.Dispose();
         }
-        _cts.Dispose();
     }
 }

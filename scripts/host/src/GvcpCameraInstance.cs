@@ -45,6 +45,7 @@ public sealed class GvcpCameraInstance : IDisposable
     private long _lastControllerTick;
 
     public string Id => _cfg.Id;
+    public string SerialNumber => _cfg.SerialNumber;
     public IPAddress Ip => _ip;
     public string MacString => FormatMac(_macBytes);
     public bool IsAlias { get; }
@@ -102,28 +103,38 @@ public sealed class GvcpCameraInstance : IDisposable
         _regs[0x0D24] = 0;
 
         _udp = new UdpClient();
-        _udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
-        _udp.Client.EnableBroadcast = true;
-        _udp.Client.Bind(new IPEndPoint(_ip, _gvcpPort));
-
-        _streamer = new GvspStreamer(cfg.Id, _ip, _source, _faults, log)
+        try
         {
-            Width = cfg.Width,
-            Height = cfg.Height,
-            PixelFormat = cfg.PixelFormat,
-            FrameRate = cfg.Fps,
-            TriggerMode = _regs[0x00010024],
-            TriggerSource = _regs[0x00010028],
-            AcquisitionMode = _regs[0x00010018]
-        };
+            _udp.Client.SetSocketOption(SocketOptionLevel.Socket, SocketOptionName.ReuseAddress, true);
+            _udp.Client.EnableBroadcast = true;
+            _udp.Client.Bind(new IPEndPoint(_ip, _gvcpPort));
 
-        // 初始化图像源（若指定了 file/folder 且 auto 模式则自动对齐宽高）
-        if (!string.Equals(cfg.Source.Type, "pattern", StringComparison.OrdinalIgnoreCase))
-        {
-            ApplySource(cfg.Source);
+            _streamer = new GvspStreamer(cfg.Id, _ip, _source, _faults, log)
+            {
+                Width = cfg.Width,
+                Height = cfg.Height,
+                PixelFormat = cfg.PixelFormat,
+                FrameRate = cfg.Fps,
+                TriggerMode = _regs[0x00010024],
+                TriggerSource = _regs[0x00010028],
+                AcquisitionMode = _regs[0x00010018]
+            };
+
+            // 初始化图像源（若指定了 file/folder 且 auto 模式则自动对齐宽高）
+            if (!string.Equals(cfg.Source.Type, "pattern", StringComparison.OrdinalIgnoreCase))
+            {
+                ApplySource(cfg.Source);
+            }
+
+            _rxTask = Task.Run(() => ReceiveLoopAsync(_cts.Token), _cts.Token);
         }
-
-        _rxTask = Task.Run(() => ReceiveLoopAsync(_cts.Token), _cts.Token);
+        catch
+        {
+            _streamer?.Dispose();
+            _udp.Dispose();
+            _cts.Dispose();
+            throw;
+        }
         _log.Info("CAM", $"Started camera '{cfg.Id}' ({cfg.UserDefinedName}, SN={cfg.SerialNumber}) at {_ip}:{_gvcpPort} mac={FormatMac(_macBytes)} {cfg.Width}x{cfg.Height} {cfg.PixelFormat}", cfg.Id);
     }
 
@@ -137,30 +148,39 @@ public sealed class GvcpCameraInstance : IDisposable
 
     public void ApplySource(ImageSourceConfig src)
     {
-        bool canResize;
+        var prepared = _source.PrepareSource(src);
         lock (_handleLock)
         {
-            canResize = _regs.GetValueOrDefault(0x0001003Cu) == 0 && !_streamer.IsAcquiring;
-        }
-
-        var (autoW, autoH) = _source.Configure(src, canResize);
-        if (autoW.HasValue && autoH.HasValue)
-        {
-            lock (_handleLock)
+            var canResize = CanChangePayload();
+            var (autoW, autoH) = _source.CommitSource(prepared, canResize);
+            if (autoW.HasValue && autoH.HasValue)
             {
                 _regs[0x00010000] = (uint)autoW.Value;
                 _regs[0x00010004] = (uint)autoH.Value;
                 _streamer.Width = autoW.Value;
                 _streamer.Height = autoH.Value;
             }
-            _log.Info("CAM", $"Auto-resized camera dimensions to {autoW.Value}x{autoH.Value}", _cfg.Id);
         }
     }
 
+    private bool CanChangePayload() => _regs.GetValueOrDefault(0x0001003Cu) == 0 && !_streamer.IsAcquiring;
+
     public void UpdateConfig(ConfigUpdateRequest req)
     {
+        // 先验证所有字段，避免后续字段失败造成部分配置生效。
+        var format = req.PixelFormat is null ? null : ProtocolConstants.NormalizePixelFormat(req.PixelFormat);
+        var triggerMode = req.TriggerMode is null ? null : ProtocolConstants.NormalizeTriggerMode(req.TriggerMode);
+        var triggerSource = req.TriggerSource is null ? null : ProtocolConstants.NormalizeTriggerSource(req.TriggerSource);
+        if (req.Fps.HasValue && !double.IsFinite(req.Fps.Value) ||
+            req.ExposureUs.HasValue && !double.IsFinite(req.ExposureUs.Value))
+            throw new ArgumentException("Numeric parameters must be finite.");
         lock (_handleLock)
         {
+            if (!CanChangePayload() &&
+                ((req.Width.HasValue && ProtocolConstants.AlignWidth(req.Width.Value) != _streamer.Width) ||
+                 (req.Height.HasValue && ProtocolConstants.AlignHeight(req.Height.Value) != _streamer.Height) ||
+                 (format != null && format != _streamer.PixelFormat)))
+                throw new InvalidOperationException("Payload is locked.");
             if (req.Width.HasValue)
             {
                 var w = ProtocolConstants.AlignWidth(req.Width.Value);
@@ -175,7 +195,7 @@ public sealed class GvcpCameraInstance : IDisposable
             }
             if (!string.IsNullOrWhiteSpace(req.PixelFormat))
             {
-                var fmt = ProtocolConstants.NormalizePixelFormat(req.PixelFormat);
+                var fmt = format!;
                 _regs[0x00010010] = ProtocolConstants.PixelFormatCode(fmt);
                 _regs[0x0001006C] = (uint)ProtocolConstants.BytesPerPixel(fmt);
                 _streamer.PixelFormat = fmt;
@@ -188,13 +208,13 @@ public sealed class GvcpCameraInstance : IDisposable
             }
             if (!string.IsNullOrWhiteSpace(req.TriggerMode))
             {
-                var tm = ProtocolConstants.NormalizeTriggerMode(req.TriggerMode);
+                var tm = triggerMode!;
                 _regs[0x00010024] = tm == "On" ? 1u : 0u;
                 _streamer.TriggerMode = _regs[0x00010024];
             }
             if (!string.IsNullOrWhiteSpace(req.TriggerSource))
             {
-                var ts = ProtocolConstants.NormalizeTriggerSource(req.TriggerSource);
+                var ts = triggerSource!;
                 _regs[0x00010028] = ts == "Line0" ? 1u : 0u;
                 _streamer.TriggerSource = _regs[0x00010028];
             }
@@ -382,6 +402,25 @@ public sealed class GvcpCameraInstance : IDisposable
     private void HandleWriteReg(IPEndPoint remote, ushort reqId, ReadOnlySpan<byte> payload)
     {
         var count = payload.Length / 8;
+        if (payload.Length == 0 || payload.Length % 8 != 0)
+        {
+            SendAck(remote, AckWriteReg, reqId, [], 0x8002);
+            return;
+        }
+        // 在写入前检查全部传输参数，防止锁定期间部分写入。
+        if (!CanChangePayload())
+        {
+            for (int i = 0; i < count; i++)
+            {
+                var address = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(i * 8, 4));
+                var value = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(i * 8 + 4, 4));
+                if (address is 0x00010000 or 0x00010004 or 0x00010010 && value != ReadRegister(address))
+                {
+                    SendAck(remote, AckWriteReg, reqId, [], 0x8006);
+                    return;
+                }
+            }
+        }
         for (int i = 0; i < count; i++)
         {
             var addr = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(i * 8, 4));
@@ -612,9 +651,10 @@ public sealed class GvcpCameraInstance : IDisposable
         return buf;
     }
 
-    private void SendAck(IPEndPoint remote, ushort ackCode, ushort reqId, ReadOnlySpan<byte> payload)
+    private void SendAck(IPEndPoint remote, ushort ackCode, ushort reqId, ReadOnlySpan<byte> payload, ushort status = 0)
     {
         var pkt = new byte[8 + payload.Length];
+        BinaryPrimitives.WriteUInt16BigEndian(pkt, status);
         BinaryPrimitives.WriteUInt16BigEndian(pkt.AsSpan(2, 2), ackCode);
         BinaryPrimitives.WriteUInt16BigEndian(pkt.AsSpan(4, 2), (ushort)payload.Length);
         BinaryPrimitives.WriteUInt16BigEndian(pkt.AsSpan(6, 2), reqId);

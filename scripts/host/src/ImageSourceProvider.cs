@@ -52,27 +52,19 @@ public sealed class ImageSourceProvider
     /// 切换图像源并返回可选的自动对齐尺寸（仅当 resizeMode=auto 且未锁定时生效）。
     /// </summary>
     public (int? AutoWidth, int? AutoHeight) Configure(ImageSourceConfig cfg, bool allowAutoResize)
+        => CommitSource(PrepareSource(cfg), allowAutoResize);
+
+    public sealed record PreparedSource(string Type, string ResizeMode, string? NextPath,
+        string? SinglePath, List<string> Files, bool Loop, int? Width, int? Height);
+
+    public PreparedSource PrepareSource(ImageSourceConfig cfg)
     {
         var type = (cfg.Type ?? "pattern").Trim().ToLowerInvariant();
         var resizeMode = ProtocolConstants.NormalizeResizeMode(cfg.ResizeMode);
 
-        // 先处理单帧插队（可独立于主模式变更单独调用）
-        if (!string.IsNullOrWhiteSpace(cfg.Next))
-        {
-            var nextPath = cfg.Next.Trim();
-            if (!File.Exists(nextPath))
-                throw new FileNotFoundException($"Next image file not found: {nextPath}", nextPath);
-
-            lock (_sync)
-            {
-                _nextQueue.Enqueue(nextPath);
-            }
-            _log.Info("SOURCE", $"Queued next image: {nextPath}", _cameraId);
-            if (type == "next")
-            {
-                return (null, null);
-            }
-        }
+        var nextPath = string.IsNullOrWhiteSpace(cfg.Next) ? null : cfg.Next.Trim();
+        if (nextPath != null && !File.Exists(nextPath))
+            throw new FileNotFoundException($"Next image file not found: {nextPath}", nextPath);
 
         List<string> resolvedFiles = [];
         string? singlePath = null;
@@ -114,7 +106,8 @@ public sealed class ImageSourceProvider
                 break;
 
             case "next":
-                return (null, null);
+                if (nextPath == null) throw new ArgumentException("Next image path required.");
+                break;
 
             default:
                 throw new ArgumentException($"Unsupported source type: {cfg.Type}. Allowed: pattern, file, files, folder, next.");
@@ -122,7 +115,7 @@ public sealed class ImageSourceProvider
 
         int? autoW = null;
         int? autoH = null;
-        if (allowAutoResize && resizeMode == "auto")
+        if (resizeMode == "auto")
         {
             var probePath = singlePath ?? resolvedFiles.FirstOrDefault();
             if (probePath is not null)
@@ -136,26 +129,24 @@ public sealed class ImageSourceProvider
             }
         }
 
+        return new PreparedSource(type, resizeMode, nextPath, singlePath, resolvedFiles, cfg.Loop, autoW, autoH);
+    }
+
+    public (int? AutoWidth, int? AutoHeight) CommitSource(PreparedSource prepared, bool allowAutoResize)
+    {
         lock (_sync)
         {
-            _type = type;
-            _singlePath = singlePath;
-            _fileList = resolvedFiles;
+            if (prepared.NextPath != null) _nextQueue.Enqueue(prepared.NextPath);
+            if (prepared.Type == "next") return (null, null);
+            _type = prepared.Type;
+            _singlePath = prepared.SinglePath;
+            _fileList = prepared.Files;
             _listIndex = 0;
-            _loop = cfg.Loop;
-            _resizeMode = resizeMode;
+            _loop = prepared.Loop;
+            _resizeMode = prepared.ResizeMode;
         }
-
-        _log.Info("SOURCE", $"Configured source type={type}, count={(singlePath is not null ? 1 : resolvedFiles.Count)}, loop={cfg.Loop}, resizeMode={resizeMode}", _cameraId,
-            new Dictionary<string, object?>
-            {
-                ["path"] = singlePath,
-                ["folder"] = cfg.Folder,
-                ["autoWidth"] = autoW,
-                ["autoHeight"] = autoH
-            });
-
-        return (autoW, autoH);
+        _log.Info("SOURCE", $"Configured source type={prepared.Type}, loop={prepared.Loop}, resizeMode={prepared.ResizeMode}", _cameraId);
+        return allowAutoResize ? (prepared.Width, prepared.Height) : (null, null);
     }
 
     public FrameData GetNextFrame(int width, int height, string pixelFormat, ushort blockId, long frameNo, bool isLocked)
