@@ -97,4 +97,4 @@ dotnet publish scripts/host/src/VirtualCameraHost.csproj -c Release -r linux-mus
 
 ## V1.1 协议行为
 
-采集支持 SingleFrame、MultiFrame（AcquisitionFrameCount）与 Continuous。控制权支持独占与普通控制，心跳超时释放采集及流目标。GevSCPD 默认 15000 ticks（1 GHz 时间戳频率），实际 SDK XML 读取需要支持最多 536 字节数据。
+采集支持 SingleFrame、MultiFrame（AcquisitionFrameCount）与 Continuous。控制权支持独占与普通控制，心跳超时释放采集及流目标。GevSCPD 连续采集默认 15000 ticks（1 GHz 时间戳频率），RGB8 单帧默认 100000 ticks（本机 VisionPro 兼容测试结果），SDK 显式写入优先，实际 SDK XML 读取需要支持最多 536 字节数据。

@@ -35,5 +35,7 @@
 - Independent 5-minute MVS receivers: Mono8 3004 and RGB8 3007 frames, zero sequence gaps and zero thrown frames. MVS reported retransmission requests/received 2/2 and 6/6. Alternating read pattern and independent producer rates likely explain the sequence gaps, but the long test did not gather SDK net-loss counters.
 - Baseline 30s alternating MVS: 301 frames each; optimized first 30s: 302 each.
 - 21 tests passed, MVS software MultiFrame delivered ten frames, HALCON software trigger delivered one, CLI Line0 delivered all 60 at 200ms.
-- RGB SDK sequential test revealed VisionPro requires fresh transport BlockID after a new stream destination and uses a separate resend socket. Candidate with destination generation, new-stream BlockID and sender-host resend allowance passed RGB open/grab/close across all three SDKs.
-- Final production correction keeps the steady-state streaming loop and buffer behavior unchanged; repeat targeted test and smoke before deployment.
+- RGB SDK sequential testing confirmed VisionPro uses a separate resend socket. Further repetitions showed BlockID reset did not remove intermittent failures; continuous per-camera BlockID restored. Destination generation prevents old-target resend. 15/30 us RGB single-frame pacing intermittently failed. 100 us passed four repeated VisionPro RGB acquisitions, with MVS and HALCON also passing. Default 100 us is now limited to RGB SingleFrame if SDK has not explicitly set GevSCPD, preserving continuous 15 us.
+- Final correction preserves steady-state continuous streaming; repeat targeted tests and smoke before deployment.
+
+RGB-specific default candidate: 100 us applied only during SingleFrame when no SDK override. All three SDK RGB checks passed; VisionPro passed four consecutive open/grab/close attempts in this candidate. Continuous modes retain 15 us; explicit GevSCPD value is preserved across mode changes.

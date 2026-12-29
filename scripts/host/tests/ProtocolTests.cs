@@ -195,7 +195,7 @@ public class ProtocolTests
         Assert.IsTrue(slow > fast + 25, $"fast={fast:F1}ms slow={slow:F1}ms");
     }
     [TestMethod, TestCategory("Phase3"), TestCategory("Integration")]
-    public async Task NewStreamDestinationStartsNewBlockSequence()
+    public async Task NewStreamDestinationPreservesBlockSequence()
     {
         using var logger = new JsonLogger(null);
         using var first = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
@@ -228,6 +228,25 @@ public class ProtocolTests
         streamer.DestPort = ((IPEndPoint)second.Client.LocalEndPoint!).Port;
         streamer.StartAcquisition();
         Assert.IsTrue(await streamer.FireHardwareTriggerAsync(streamer.SessionId));
-        Assert.AreEqual((ushort)1, await ReceiveBlock(second));
+        Assert.AreEqual((ushort)3, await ReceiveBlock(second));
+    }
+    [TestMethod, TestCategory("Phase3")]
+    public async Task RgbSingleFrameDefaultDelayPreservesExplicitSdkSetting()
+    {
+        using var logger = new JsonLogger(null);
+        using var reservation = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        var port = ((IPEndPoint)reservation.Client.LocalEndPoint!).Port;
+        reservation.Dispose();
+        using var cam = new GvcpCameraInstance(new CameraConfig { PixelFormat = "RGB8Packed" },
+            IPAddress.Loopback, IPAddress.Parse("255.0.0.0"), [2, 0, 0, 0, 0, 1], false, port, logger);
+        using var client = new UdpClient();
+        client.Connect(IPAddress.Loopback, port);
+        Assert.AreEqual(15000u, cam.GetStatus().PacketDelay);
+        Assert.AreEqual((ushort)0, await Command(client, 0x82, 0x0A00, 2, 0x00010018, 0));
+        Assert.AreEqual(100000u, cam.GetStatus().PacketDelay);
+        Assert.AreEqual((ushort)0, await Command(client, 0x82, 0x00010018, 2));
+        Assert.AreEqual(15000u, cam.GetStatus().PacketDelay);
+        Assert.AreEqual((ushort)0, await Command(client, 0x82, 0x0D08, 45000, 0x00010018, 0));
+        Assert.AreEqual(45000u, cam.GetStatus().PacketDelay);
     }
 }

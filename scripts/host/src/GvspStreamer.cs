@@ -27,7 +27,6 @@ public sealed class GvspStreamer : IDisposable
     private readonly Channel<Action> _controlPackets = Channel.CreateBounded<Action>(16);
     private readonly Task _controlWorker;
     private ushort _blockId = 1;
-    private bool _resetBlockOnStart;
     private long _frameCounter;
     private long _framesSent;
     private long _framesAcquired;
@@ -70,7 +69,6 @@ public sealed class GvspStreamer : IDisposable
             {
                 if (Equals(_destIp, value)) return;
                 _destIp = value;
-                _resetBlockOnStart = true;
                 Interlocked.Increment(ref _streamEpoch);
             }
         }
@@ -84,7 +82,6 @@ public sealed class GvspStreamer : IDisposable
             {
                 if (_destPort == value) return;
                 _destPort = value;
-                _resetBlockOnStart = true;
                 Interlocked.Increment(ref _streamEpoch);
             }
         }
@@ -124,12 +121,6 @@ public sealed class GvspStreamer : IDisposable
             if (_disposed || _session != null) return;
             _faulted = false;
             Interlocked.Increment(ref _streamEpoch);
-            // 新流目标对应新的传输接收上下文；VisionPro 重新打开时从 BlockID 1 开始等待。
-            if (_resetBlockOnStart)
-            {
-                _blockId = 1;
-                _resetBlockOnStart = false;
-            }
             var budget = AcquisitionMode switch
             {
                 ProtocolConstants.AcqModeSingleFrame => 1L,
@@ -180,27 +171,37 @@ public sealed class GvspStreamer : IDisposable
 
     public void SendTestPacket(uint scpsPacketSize)
     {
-        var epoch = Interlocked.Read(ref _streamEpoch);
-        if (!_controlPackets.Writer.TryWrite(() => SendTestPacketCore(scpsPacketSize, epoch)))
-            _log.Warn("GVSP", "Test packet queue full", _cameraId);
-    }
-
-    private void SendTestPacketCore(uint scpsPacketSize, long epoch)
-    {
         IPEndPoint dest;
+        long epoch;
         lock (_sync)
         {
             if (DestIp is null || DestPort <= 0) return;
             dest = new IPEndPoint(DestIp, DestPort);
+            epoch = Interlocked.Read(ref _streamEpoch);
         }
+
+        // SDK 在获取推荐包大小时依赖测试包与 WRITEREG_ACK 的顺序。
+        // 空闲发送通道立即发出测试包，繁忙时才进入有界请求队列。
+        if (Monitor.TryEnter(_txSync))
+        {
+            try { SendTestPacketLocked(scpsPacketSize, dest, epoch); }
+            finally { Monitor.Exit(_txSync); }
+        }
+        else if (!_controlPackets.Writer.TryWrite(() =>
+        {
+            lock (_txSync) SendTestPacketLocked(scpsPacketSize, dest, epoch);
+        }))
+            _log.Warn("GVSP", "Test packet queue full", _cameraId);
+    }
+
+    private void SendTestPacketLocked(uint scpsPacketSize, IPEndPoint dest, long epoch)
+    {
+        if (epoch != Interlocked.Read(ref _streamEpoch)) return;
         var udpPayloadLen = Math.Clamp((int)scpsPacketSize - 28, 36, 8972);
-        var buf = new byte[udpPayloadLen];
         try
         {
-            lock (_txSync)
-            {
-                if (epoch == Interlocked.Read(ref _streamEpoch)) _udp.Send(buf, buf.Length, dest);
-            }
+            var buf = new byte[udpPayloadLen];
+            _udp.Send(buf, buf.Length, dest);
             _log.Info("GVSP", $"TestPacket sent size={udpPayloadLen} dest={dest}", _cameraId);
         }
         catch (Exception ex)

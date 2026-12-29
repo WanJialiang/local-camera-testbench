@@ -44,6 +44,7 @@ public sealed class GvcpCameraInstance : IDisposable
     private uint _ccp;
     private IPEndPoint? _controllerEndpoint;
     private long _lastControllerTick;
+    private bool _packetDelayExplicit;
 
     public string Id => _cfg.Id;
     public string SerialNumber => _cfg.SerialNumber;
@@ -207,6 +208,7 @@ public sealed class GvcpCameraInstance : IDisposable
                 _regs[0x00010010] = ProtocolConstants.PixelFormatCode(fmt);
                 _regs[0x0001006C] = (uint)ProtocolConstants.BytesPerPixel(fmt);
                 _streamer.PixelFormat = fmt;
+                UpdateDefaultPacketDelay();
             }
             if (req.Fps.HasValue)
             {
@@ -621,6 +623,7 @@ public sealed class GvcpCameraInstance : IDisposable
                 break;
 
             case 0x0D08:
+                _packetDelayExplicit = true;
                 _regs[addr] = val;
                 _streamer.PacketDelay = val;
                 break;
@@ -647,6 +650,7 @@ public sealed class GvcpCameraInstance : IDisposable
                 _regs[addr] = ProtocolConstants.PixelFormatCode(fmtName);
                 _regs[0x0001006C] = (uint)ProtocolConstants.BytesPerPixel(fmtName);
                 _streamer.PixelFormat = fmtName;
+                UpdateDefaultPacketDelay();
                 break;
 
             case 0x00010070:
@@ -657,6 +661,7 @@ public sealed class GvcpCameraInstance : IDisposable
             case 0x00010018:
                 _regs[addr] = val;
                 _streamer.AcquisitionMode = val;
+                UpdateDefaultPacketDelay();
                 break;
 
             case 0x0001001C:
@@ -695,6 +700,17 @@ public sealed class GvcpCameraInstance : IDisposable
                 _regs[addr] = val;
                 break;
         }
+    }
+
+    private void UpdateDefaultPacketDelay()
+    {
+        if (_packetDelayExplicit) return;
+        // WSL2 本机实测：VisionPro RGB8 单帧在 15/30 us 下偶发重传失败，100 us 重复四次成功。
+        // 仅调整未显式配置的单帧色彩图默认值，连续采集保持原有节流。
+        uint delay = _streamer.PixelFormat == "RGB8Packed" &&
+            _streamer.AcquisitionMode == ProtocolConstants.AcqModeSingleFrame ? 100000u : 15000u;
+        _regs[0x0D08] = delay;
+        _streamer.PacketDelay = delay;
     }
 
     private void ReadMemory(uint addr, Span<byte> dest)
