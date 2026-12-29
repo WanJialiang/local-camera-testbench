@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- Prevented MAC address collisions during dynamic camera `add` / `remove` cycles by tracking a monotonic nonce against active MACs, with IP alias rollback if camera initialization fails (`CameraManager`).
+- Fixed `fault disconnect` race condition by locking CCP/controller/lock reset under `_handleLock` and stopping active GVSP acquisition immediately (`GvcpCameraInstance`).
+- Made `trigger` HTTP handling asynchronous (`TriggerAsync`) with dynamic CLI request timeouts so multi-pulse triggers no longer hit the 10-second timeout or block the HTTP thread (`AdminApiServer`, `GvcpCameraInstance`, `camera-testbench.ps1`).
+- Fixed `camera-testbench.ps1` edge cases: safe `Add-Member` for `-Config` JSONs missing `adminPort`, full CLI parameter overrides on default `start`, and safe positional-argument SHA-256 verification when staging `VirtualCameraHost` into WSL2.
+
+### Performance
+- Eliminated per-packet GVSP heap allocations by reusing a single send buffer (`_sendBuf`) and reconstructing `PACKETRESEND_CMD` frames directly from the last frame buffer; serialized UDP sending under `_txSync` and made injected delay waits cancellable on stop (`GvspStreamer`).
+
 ## [1.0.0] - 2026-12-29
 
 ### Added
