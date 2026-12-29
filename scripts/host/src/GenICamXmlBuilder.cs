@@ -24,10 +24,10 @@ public static class GenICamXmlBuilder
               SchemaMinorVersion="1"
               SchemaSubMinorVersion="0"
               MajorVersion="1"
-              MinorVersion="0"
+              MinorVersion="1"
               SubMinorVersion="0"
               ProductGuid="11111111-2222-3333-4444-555555555555"
-              VersionGuid="66666666-7777-8888-9999-000000000002"
+              VersionGuid="66666666-7777-8888-9999-000000000003"
               xmlns="http://www.genicam.org/GenApi/Version_1_1"
               xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
               xsi:schemaLocation="http://www.genicam.org/GenApi/Version_1_1 http://www.genicam.org/GenApi/GenApiSchema_Version_1_1.xsd">
@@ -64,6 +64,7 @@ public static class GenICamXmlBuilder
 
               <Category Name="AcquisitionControl" NameSpace="Standard">
                 <pFeature>AcquisitionMode</pFeature>
+                <pFeature>AcquisitionFrameCount</pFeature>
                 <pFeature>AcquisitionStart</pFeature>
                 <pFeature>AcquisitionStop</pFeature>
                 <pFeature>TriggerSelector</pFeature>
@@ -290,6 +291,21 @@ public static class GenICamXmlBuilder
               </Enumeration>
               <IntReg Name="AcquisitionModeReg">
                 <Address>0x00010018</Address>
+                <Length>4</Length>
+                <AccessMode>RW</AccessMode>
+                <pPort>Device</pPort>
+                <Endianess>BigEndian</Endianess>
+              </IntReg>
+
+              <Integer Name="AcquisitionFrameCount" NameSpace="Standard">
+                <Visibility>Beginner</Visibility>
+                <pIsLocked>TLParamsLocked</pIsLocked>
+                <pValue>AcquisitionFrameCountReg</pValue>
+                <Min>1</Min>
+                <Max>65535</Max>
+              </Integer>
+              <IntReg Name="AcquisitionFrameCountReg">
+                <Address>0x00010070</Address>
                 <Length>4</Length>
                 <AccessMode>RW</AccessMode>
                 <pPort>Device</pPort>

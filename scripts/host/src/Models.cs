@@ -97,6 +97,9 @@ public sealed class CameraStatus
     public double ExposureUs { get; set; }
     public int Gain { get; set; }
     public long FramesSent { get; set; }
+    public long FramesAcquired { get; set; }
+    public uint AcquisitionFrameCount { get; set; } = 1;
+    public uint PacketDelay { get; set; }
     public string SourceType { get; set; } = "pattern";
     public string? LastSource { get; set; }
     public string? ControllerIp { get; set; }

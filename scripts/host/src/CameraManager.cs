@@ -21,6 +21,7 @@ public sealed class CameraManager : IDisposable
 
     private readonly UdpClient? _bcastUdp;
     private readonly Task? _bcastTask;
+    private readonly Task _heartbeatTask;
 
     public string InterfaceName { get; }
     public IPAddress PrimaryIp { get; }
@@ -57,6 +58,7 @@ public sealed class CameraManager : IDisposable
             _log.Warn("NET", $"Shared broadcast listener unavailable: {ex.Message}");
         }
 
+        _heartbeatTask = Task.Run(() => CheckHeartbeatsAsync(_cts.Token));
         _log.Info("NET", $"Primary interface={InterfaceName} ip={PrimaryIp}/{PrefixLength} mac={BitConverter.ToString(BaseMac).Replace('-', ':')}");
     }
 
@@ -220,6 +222,21 @@ public sealed class CameraManager : IDisposable
         throw new InvalidOperationException("No free MAC address available for virtual camera.");
     }
 
+    private async Task CheckHeartbeatsAsync(CancellationToken ct)
+    {
+        using var timer = new PeriodicTimer(TimeSpan.FromMilliseconds(100));
+        try
+        {
+            while (await timer.WaitForNextTickAsync(ct))
+            {
+                List<GvcpCameraInstance> snapshot;
+                lock (_sync) snapshot = _cameras.Values.ToList();
+                foreach (var camera in snapshot) camera.CheckHeartbeatTimeout();
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+    }
+
     private async Task BroadcastReceiveLoopAsync(CancellationToken ct)
     {
         if (_bcastUdp is null) return;
@@ -323,6 +340,7 @@ public sealed class CameraManager : IDisposable
             if (_disposed) return;
             _disposed = true;
             _cts.Cancel();
+            _heartbeatTask.GetAwaiter().GetResult();
             _bcastUdp?.Dispose();
             try { _bcastTask?.Wait(300); } catch { }
 

@@ -94,3 +94,7 @@ $dual = Join-Path (Split-Path -Parent (Split-Path -Parent $cam)) 'assets/cam-dua
 ```powershell
 dotnet publish scripts/host/src/VirtualCameraHost.csproj -c Release -r linux-musl-x64 --self-contained true -p:PublishSingleFile=true -p:EnableCompressionInSingleFile=true -p:InvariantGlobalization=true -p:DebugType=None -o scripts/host
 ```
+
+## V1.1 协议行为
+
+采集支持 SingleFrame、MultiFrame（AcquisitionFrameCount）与 Continuous。控制权支持独占与普通控制，心跳超时释放采集及流目标。GevSCPD 默认 15000 ticks（1 GHz 时间戳频率），实际 SDK XML 读取需要支持最多 536 字节数据。

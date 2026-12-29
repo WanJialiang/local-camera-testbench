@@ -42,7 +42,7 @@ public sealed class GvcpCameraInstance : IDisposable
     private bool _disposed;
 
     private uint _ccp;
-    private IPAddress? _controllerIp;
+    private IPEndPoint? _controllerEndpoint;
     private long _lastControllerTick;
 
     public string Id => _cfg.Id;
@@ -63,7 +63,7 @@ public sealed class GvcpCameraInstance : IDisposable
         _log = log;
 
         _xmlBytes = GenICamXmlBuilder.BuildAlignedXmlBytes(cfg.ModelName, cfg.VendorName);
-        var url = $"Local:VirtualCam.xml;{GenICamXmlBuilder.XmlBaseAddress:x8};{_xmlBytes.Length:x}";
+        var url = $"Local:VirtualCam-v11.xml;{GenICamXmlBuilder.XmlBaseAddress:x8};{_xmlBytes.Length:x}";
         _firstUrlBytes = new byte[512];
         var urlAscii = Encoding.ASCII.GetBytes(url);
         Buffer.BlockCopy(urlAscii, 0, _firstUrlBytes, 0, Math.Min(urlAscii.Length, 511));
@@ -78,6 +78,7 @@ public sealed class GvcpCameraInstance : IDisposable
         _regs[0x0001000C] = 0;
         _regs[0x00010010] = ProtocolConstants.PixelFormatCode(cfg.PixelFormat);
         _regs[0x00010018] = ProtocolConstants.AcqModeContinuous;
+        _regs[0x00010070] = 1;
         _regs[0x00010024] = cfg.TriggerMode == "On" ? 1u : 0u;
         _regs[0x00010028] = cfg.TriggerSource == "Line0" ? 1u : 0u;
         _regs[0x00010030] = (uint)Math.Clamp(Math.Round(cfg.ExposureUs), 10, 1_000_000);
@@ -92,14 +93,14 @@ public sealed class GvcpCameraInstance : IDisposable
         _regs[0x00010064] = 0;
         _regs[0x0001006C] = (uint)ProtocolConstants.BytesPerPixel(cfg.PixelFormat);
 
-        _regs[0x0934] = 0xE0000004u; // UN | SN | HeartbeatDisable | PacketResend
+        _regs[0x0934] = 0xC0000004u; // UN | SN | PacketResend，未实现禁用心跳功能
         _regs[0x0938] = 3000;
         _regs[0x0950] = 0;
         _regs[0x0954] = 0;
         _regs[0x0958] = 1000;
         _regs[0x0D00] = 0;
         _regs[0x0D04] = 1500;
-        _regs[0x0D08] = 0;
+        _regs[0x0D08] = 15000;
         _regs[0x0D18] = 0;
         _regs[0x0D24] = 0;
 
@@ -118,7 +119,8 @@ public sealed class GvcpCameraInstance : IDisposable
                 FrameRate = cfg.Fps,
                 TriggerMode = _regs[0x00010024],
                 TriggerSource = _regs[0x00010028],
-                AcquisitionMode = _regs[0x00010018]
+                AcquisitionMode = _regs[0x00010018],
+                PacketDelay = _regs[0x0D08]
             };
 
             // 初始化图像源（若指定了 file/folder 且 auto 模式则自动对齐宽高）
@@ -265,15 +267,7 @@ public sealed class GvcpCameraInstance : IDisposable
             disconnected = _faults.IsDisconnected();
             if (disconnected)
             {
-                _ccp = 0;
-                _controllerIp = null;
-                _regs[0x0001003C] = 0;
-                _streamer.IsLocked = false;
-                _streamer.StopAcquisition(abort: true);
-                _streamer.DestIp = null;
-                _streamer.DestPort = 0;
-                _regs[0x0D00] = 0;
-                _regs[0x0D18] = 0;
+                ReleaseControlLocked("disconnect");
             }
         }
         _log.Warn("FAULT", $"Applied fault={req.Fault} count={req.Count} ms={req.Ms}", _cfg.Id);
@@ -310,9 +304,12 @@ public sealed class GvcpCameraInstance : IDisposable
                 ExposureUs = _regs.GetValueOrDefault(0x00010030u),
                 Gain = (int)_regs.GetValueOrDefault(0x00010034u),
                 FramesSent = _streamer.FramesSent,
+                FramesAcquired = _streamer.FramesAcquired,
+                AcquisitionFrameCount = _streamer.AcquisitionFrameCount,
+                PacketDelay = _streamer.PacketDelay,
                 SourceType = _source.SourceType,
                 LastSource = _source.LastSource,
-                ControllerIp = _controllerIp?.ToString(),
+                ControllerIp = _controllerEndpoint?.Address.ToString(),
                 Faults = _faults.GetSnapshot()
             };
         }
@@ -351,11 +348,10 @@ public sealed class GvcpCameraInstance : IDisposable
         var len = BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(4, 2));
         var reqId = BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(6, 2));
 
-        CheckHeartbeatTimeout();
-        if (_controllerIp is not null && remote.Address.Equals(_controllerIp))
-        {
+        if (len != data.Length - 8 || len > 536) return;
+        CheckHeartbeatTimeoutLocked();
+        if (cmd != CmdDiscovery && IsController(remote))
             _lastControllerTick = Stopwatch.GetTimestamp();
-        }
 
         switch (cmd)
         {
@@ -394,7 +390,7 @@ public sealed class GvcpCameraInstance : IDisposable
                     var blockId = BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(10, 2));
                     var firstPkt = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(12, 4)) & 0x00FFFFFFu;
                     var lastPkt = BinaryPrimitives.ReadUInt32BigEndian(data.AsSpan(16, 4)) & 0x00FFFFFFu;
-                    _streamer.QueueResend(blockId, firstPkt, lastPkt);
+                    if (IsController(remote)) _streamer.QueueResend(blockId, firstPkt, lastPkt);
                 }
                 break;
         }
@@ -402,11 +398,30 @@ public sealed class GvcpCameraInstance : IDisposable
 
     private void HandleReadReg(IPEndPoint remote, ushort reqId, ReadOnlySpan<byte> payload)
     {
+        if (payload.Length == 0 || payload.Length % 4 != 0)
+        {
+            SendAck(remote, AckReadReg, reqId, [], 0x8002);
+            return;
+        }
+        if (_ccp == 1 && !IsController(remote))
+        {
+            for (var i = 0; i < payload.Length; i += 4)
+                if (BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(i, 4)) != 0x0A00)
+                {
+                    SendAck(remote, AckReadReg, reqId, [], 0x8006);
+                    return;
+                }
+        }
         var count = payload.Length / 4;
         var outBuf = new byte[count * 4];
         for (int i = 0; i < count; i++)
         {
             var addr = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(i * 4, 4));
+            if (addr % 4 != 0 || addr > 0x00010070)
+            {
+                SendAck(remote, AckReadReg, reqId, [], 0x8003);
+                return;
+            }
             BinaryPrimitives.WriteUInt32BigEndian(outBuf.AsSpan(i * 4, 4), ReadRegister(addr));
         }
         SendAck(remote, AckReadReg, reqId, outBuf);
@@ -420,26 +435,53 @@ public sealed class GvcpCameraInstance : IDisposable
             SendAck(remote, AckWriteReg, reqId, [], 0x8002);
             return;
         }
-        // 在写入前检查全部传输参数，防止锁定期间部分写入。
-        if (!CanChangePayload())
+        // 预检整批命令及控制权，防止非法请求造成部分写入。
+        var hasControl = IsController(remote);
+        for (int i = 0; i < count; i++)
         {
-            for (int i = 0; i < count; i++)
+            var address = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(i * 8, 4));
+            var value = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(i * 8 + 4, 4));
+            if (address == 0x0A00)
             {
-                var address = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(i * 8, 4));
-                var value = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(i * 8 + 4, 4));
-                if ((address is 0x00010000 or 0x00010004 or 0x00010010 ||
-                    _streamer.IsAcquiring && address is 0x00010018 or 0x00010024 or 0x00010028 or 0x0D00 or 0x0D18) && value != ReadRegister(address))
+                if ((_ccp != 0 && !IsController(remote)) || value > 2)
                 {
                     SendAck(remote, AckWriteReg, reqId, [], 0x8006);
                     return;
                 }
+                hasControl = value != 0;
+                continue;
+            }
+            if (!hasControl)
+            {
+                SendAck(remote, AckWriteReg, reqId, [], 0x8006);
+                return;
+            }
+            if (!_regs.ContainsKey(address) && address is not (0x0001001C or 0x00010020 or 0x0001002C))
+            {
+                SendAck(remote, AckWriteReg, reqId, [], 0x8003);
+                return;
+            }
+            if (address % 4 != 0 || address == 0x00010010 && value is not (ProtocolConstants.PixelFormatMono8 or ProtocolConstants.PixelFormatRgb8Packed) ||
+                address == 0x00010018 && value > 2 || address is 0x00010024 or 0x00010028 && value > 1 ||
+                address == 0x00010070 && value is < 1 or > 65535 || address == 0x0D08 && value > 1000000)
+            {
+                SendAck(remote, AckWriteReg, reqId, [], 0x8002);
+                return;
+            }
+            if (!CanChangePayload() &&
+                (address is 0x00010000 or 0x00010004 or 0x00010010 ||
+                 _streamer.IsAcquiring && address is 0x00010018 or 0x00010024 or 0x00010028 or 0x00010070 or 0x0D00 or 0x0D18) &&
+                value != ReadRegister(address))
+            {
+                SendAck(remote, AckWriteReg, reqId, [], 0x8006);
+                return;
             }
         }
         for (int i = 0; i < count; i++)
         {
             var addr = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(i * 8, 4));
             var val = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(i * 8 + 4, 4));
-            WriteRegister(addr, val, remote.Address);
+            WriteRegister(addr, val, remote);
         }
         var outBuf = new byte[4];
         BinaryPrimitives.WriteUInt16BigEndian(outBuf.AsSpan(2, 2), (ushort)count);
@@ -448,9 +490,25 @@ public sealed class GvcpCameraInstance : IDisposable
 
     private void HandleReadMem(IPEndPoint remote, ushort reqId, ReadOnlySpan<byte> payload)
     {
-        if (payload.Length < 8) return;
+        if (_ccp == 1 && !IsController(remote))
+        {
+            SendAck(remote, AckReadMem, reqId, [], 0x8006);
+            return;
+        }
+        if (payload.Length != 8)
+        {
+            SendAck(remote, AckReadMem, reqId, [], 0x8002);
+            return;
+        }
         var addr = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(0, 4));
         var count = BinaryPrimitives.ReadUInt16BigEndian(payload.Slice(6, 2));
+        // MVS 和 VisionPro 实测 XML 读取请求为 536 字节数据，保留这一兼容上限。
+        if (count == 0 || count > 536 || count % 4 != 0 || addr % 4 != 0 || addr > uint.MaxValue - count ||
+            (addr > 0x00010070 && (addr < GenICamXmlBuilder.XmlBaseAddress || addr >= GenICamXmlBuilder.XmlBaseAddress + _xmlBytes.Length)))
+        {
+            SendAck(remote, AckReadMem, reqId, [], 0x8002);
+            return;
+        }
         var outBuf = new byte[4 + count];
         BinaryPrimitives.WriteUInt32BigEndian(outBuf.AsSpan(0, 4), addr);
         ReadMemory(addr, outBuf.AsSpan(4, count));
@@ -459,15 +517,25 @@ public sealed class GvcpCameraInstance : IDisposable
 
     private void HandleWriteMem(IPEndPoint remote, ushort reqId, ReadOnlySpan<byte> payload)
     {
-        if (payload.Length < 4) return;
+        if (!IsController(remote))
+        {
+            SendAck(remote, AckWriteMem, reqId, [], 0x8006);
+            return;
+        }
+        if (payload.Length < 8 || payload.Length > 516 || payload.Length % 4 != 0)
+        {
+            SendAck(remote, AckWriteMem, reqId, [], 0x8002);
+            return;
+        }
         var addr = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(0, 4));
         var bytes = payload.Slice(4);
-        if (addr >= 0x00E8 && addr < 0x00F8)
+        if (addr >= 0x00E8 && addr < 0x00F8 && addr % 4 == 0 && bytes.Length <= 0x00F8 - addr)
         {
             var offset = (int)(addr - 0x00E8);
             var copy = Math.Min(bytes.Length, _userDefinedName.Length - offset);
             bytes.Slice(0, copy).CopyTo(_userDefinedName.AsSpan(offset, copy));
         }
+        else { SendAck(remote, AckWriteMem, reqId, [], 0x8003); return; }
         var outBuf = new byte[4];
         BinaryPrimitives.WriteUInt16BigEndian(outBuf.AsSpan(2, 2), (ushort)bytes.Length);
         SendAck(remote, AckWriteMem, reqId, outBuf);
@@ -489,7 +557,7 @@ public sealed class GvcpCameraInstance : IDisposable
             0x0600 => 1,
             0x0900 => 0,
             0x0904 => 1,
-            0x0934 => _regs.GetValueOrDefault(0x0934u, 0xE0000004u),
+            0x0934 => _regs.GetValueOrDefault(0x0934u, 0xC0000004u),
             0x0938 => _regs.GetValueOrDefault(0x0938u, 3000u),
             0x093C => 0,
             0x0940 => 1000000000,
@@ -501,14 +569,19 @@ public sealed class GvcpCameraInstance : IDisposable
         };
     }
 
-    private void WriteRegister(uint addr, uint val, IPAddress senderIp)
+    private void WriteRegister(uint addr, uint val, IPEndPoint sender)
     {
         switch (addr)
         {
             case 0x0A00:
-                _ccp = val;
-                _controllerIp = val == 0 ? null : senderIp;
-                if (val != 0) _lastControllerTick = Stopwatch.GetTimestamp();
+                if (val == 0) ReleaseControlLocked("CCP release");
+                else
+                {
+                    _ccp = val;
+                    _controllerEndpoint = sender;
+                    _lastControllerTick = Stopwatch.GetTimestamp();
+                    _log.Info("GVCP", $"CCP={val} controller={sender}", Id);
+                }
                 break;
 
             case 0x0938:
@@ -557,6 +630,11 @@ public sealed class GvcpCameraInstance : IDisposable
                 _regs[addr] = ProtocolConstants.PixelFormatCode(fmtName);
                 _regs[0x0001006C] = (uint)ProtocolConstants.BytesPerPixel(fmtName);
                 _streamer.PixelFormat = fmtName;
+                break;
+
+            case 0x00010070:
+                _regs[addr] = val;
+                _streamer.AcquisitionFrameCount = val;
                 break;
 
             case 0x00010018:
@@ -667,6 +745,7 @@ public sealed class GvcpCameraInstance : IDisposable
 
     private void SendAck(IPEndPoint remote, ushort ackCode, ushort reqId, ReadOnlySpan<byte> payload, ushort status = 0)
     {
+        if (status != 0) _log.Warn("GVCP", $"ACK error={status:X4} command={ackCode:X4} id={reqId} remote={remote}", Id);
         var pkt = new byte[8 + payload.Length];
         BinaryPrimitives.WriteUInt16BigEndian(pkt, status);
         BinaryPrimitives.WriteUInt16BigEndian(pkt.AsSpan(2, 2), ackCode);
@@ -676,18 +755,33 @@ public sealed class GvcpCameraInstance : IDisposable
         _udp.Send(pkt, pkt.Length, remote);
     }
 
-    private void CheckHeartbeatTimeout()
+    private bool IsController(IPEndPoint remote) => _ccp != 0 && remote.Equals(_controllerEndpoint);
+
+    public void CheckHeartbeatTimeout()
     {
-        if (_ccp == 0 || _controllerIp is null) return;
+        lock (_handleLock) if (!_disposed) CheckHeartbeatTimeoutLocked();
+    }
+
+    private void CheckHeartbeatTimeoutLocked()
+    {
+        if (_ccp == 0 || _controllerEndpoint is null) return;
         var timeoutMs = _regs.GetValueOrDefault(0x0938u, 3000u);
-        if (timeoutMs == 0) return;
-        var elapsed = Stopwatch.GetElapsedTime(_lastControllerTick).TotalMilliseconds;
-        if (elapsed > timeoutMs)
-        {
-            _log.Warn("GVCP", $"Heartbeat timeout ({elapsed:F0}ms > {timeoutMs}ms), releasing CCP", _cfg.Id);
-            _ccp = 0;
-            _controllerIp = null;
-        }
+        if (Stopwatch.GetElapsedTime(_lastControllerTick).TotalMilliseconds > timeoutMs)
+            ReleaseControlLocked("heartbeat timeout");
+    }
+
+    private void ReleaseControlLocked(string reason)
+    {
+        _ccp = 0;
+        _controllerEndpoint = null;
+        _regs[0x0001003C] = 0;
+        _streamer.IsLocked = false;
+        _streamer.StopAcquisition(abort: true);
+        _streamer.DestIp = null;
+        _streamer.DestPort = 0;
+        _regs[0x0D00] = 0;
+        _regs[0x0D18] = 0;
+        _log.Info("GVCP", $"Control released: {reason}", Id);
     }
 
     private static uint IpToUInt32(IPAddress ip) => BinaryPrimitives.ReadUInt32BigEndian(ip.GetAddressBytes());

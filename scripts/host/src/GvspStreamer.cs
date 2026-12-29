@@ -29,6 +29,9 @@ public sealed class GvspStreamer : IDisposable
     private ushort _blockId = 1;
     private long _frameCounter;
     private long _framesSent;
+    private long _framesAcquired;
+    public long FramesAcquired => Interlocked.Read(ref _framesAcquired);
+    public uint AcquisitionFrameCount { get; set; } = 1;
 
     // 复用单帧发包缓冲；重传直接基于上一帧原图按 packetId 现算偏移，避免每包堆分配
     private byte[] _sendBuf = new byte[8 + 8192];
@@ -47,7 +50,7 @@ public sealed class GvspStreamer : IDisposable
     public int Height { get; set; } = 480;
     public string PixelFormat { get; set; } = "Mono8";
     public uint PacketSize { get; set; } = 1500;
-    public uint PacketDelay { get; set; }
+    public uint PacketDelay { get; set; } = 15000;
     public double FrameRate { get; set; } = 10.0;
     public uint TriggerMode { get; set; }     // 0=Off, 1=On
     public uint TriggerSource { get; set; }   // 0=Software, 1=Line0
@@ -234,6 +237,12 @@ public sealed class GvspStreamer : IDisposable
     private async Task RunSessionAsync(AcquisitionSession session)
     {
         var ct = session.Stop.Token;
+        var remaining = AcquisitionMode switch
+        {
+            ProtocolConstants.AcqModeSingleFrame => 1L,
+            ProtocolConstants.AcqModeMultiFrame => AcquisitionFrameCount,
+            _ => long.MaxValue
+        };
         try
         {
             // 等待启动命令 ACK，兼容现有 SDK 首帧接收。
@@ -244,7 +253,7 @@ public sealed class GvspStreamer : IDisposable
                 {
                     var start = Stopwatch.GetTimestamp();
                     SendOneFrame("freerun", session);
-                    if (AcquisitionMode == ProtocolConstants.AcqModeSingleFrame) break;
+                    if (--remaining == 0) break;
                     var delay = Math.Max(1, (int)(1000 / Math.Clamp(FrameRate, 0.2, 120.0)
                         - Stopwatch.GetElapsedTime(start).TotalMilliseconds));
                     await Task.Delay(delay, ct);
@@ -256,7 +265,7 @@ public sealed class GvspStreamer : IDisposable
                 {
                     try { request.TrySetResult(SendOneFrame(session.TriggerSource == 0 ? "soft-trigger" : "cli-hw-trigger", session)); }
                     catch { request.TrySetResult(false); throw; }
-                    if (AcquisitionMode == ProtocolConstants.AcqModeSingleFrame) break;
+                    if (--remaining == 0) break;
                 }
             }
         }
@@ -297,6 +306,7 @@ public sealed class GvspStreamer : IDisposable
 
         if (_faults.ConsumeTimeout())
         {
+            Interlocked.Increment(ref _framesAcquired);
             _log.Warn("FAULT", $"Injected timeout fault: dropped entire frame (reason={reason})", _cameraId);
             return false;
         }
@@ -346,13 +356,14 @@ public sealed class GvspStreamer : IDisposable
             return false;
         }
 
+        Interlocked.Increment(ref _framesAcquired);
         var image = frame.Bytes;
         var totalBytes = image.Length;
         var pixelFormatCode = ProtocolConstants.PixelFormatCode(fmt);
         var dropCount = _faults.ConsumeDropPackets();
         var ticks = (ulong)(_clock.Elapsed.TotalSeconds * 1_000_000_000.0);
-        var maxChunk = Math.Clamp((int)pktSize - 36, 500, 8192);
-        var paceTicks = Stopwatch.Frequency / 65_000; // ~15 us pacing
+        var maxChunk = Math.Clamp((int)pktSize - 36, 500, 8964);
+        var paceTicks = (long)(PacketDelay * (double)Stopwatch.Frequency / 1_000_000_000);
 
         try
         {
@@ -394,6 +405,7 @@ public sealed class GvspStreamer : IDisposable
                     packetId++;
                     while (Stopwatch.GetTimestamp() - pStart < paceTicks)
                     {
+                        if (abort.IsCancellationRequested) return false;
                         Thread.SpinWait(12);
                     }
                 }

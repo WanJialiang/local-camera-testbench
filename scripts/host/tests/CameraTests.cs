@@ -64,7 +64,7 @@ public class CameraTests
             var response = await client.ReceiveAsync(cts.Token);
             return System.Buffers.Binary.BinaryPrimitives.ReadUInt16BigEndian(response.Buffer);
         }
-        Assert.AreEqual((ushort)0, await Write(0x0001003C, 1));
+        Assert.AreEqual((ushort)0, await Write(0x0A00, 2, 0x0001003C, 1));
         Assert.AreNotEqual((ushort)0, await Write(0x00010030, 55, 0x00010000, 800));
         Assert.AreEqual(640, cam.GetStatus().Width);
         Assert.AreEqual(10000d, cam.GetStatus().ExposureUs);
@@ -125,7 +125,7 @@ public class CameraTests
         }
         try
         {
-            await Write(0x0D18, 0x7F000001, 0x0D00, (uint)((IPEndPoint)receiver.Client.LocalEndPoint!).Port);
+            await Write(0x0A00, 2, 0x0D18, 0x7F000001, 0x0D00, (uint)((IPEndPoint)receiver.Client.LocalEndPoint!).Port);
             await Task.WhenAll(Task.Run(() => cam.ApplySource(new ImageSourceConfig { Type = "file", Path = path })),
                 Write(0x0001001C, 1));
             var packet = await receiver.ReceiveAsync(limit.Token);
