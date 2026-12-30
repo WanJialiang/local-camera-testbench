@@ -44,6 +44,7 @@ public sealed class GvcpCameraInstance : IDisposable
     private uint _ccp;
     private IPEndPoint? _controllerEndpoint;
     private long _lastControllerTick;
+    private (long Session, ushort Id, long Tick)? _lastSoftwareRequest;
     private bool _packetDelayExplicit;
 
     public string Id => _cfg.Id;
@@ -514,7 +515,7 @@ public sealed class GvcpCameraInstance : IDisposable
             bool payloadChange = address is 0x00010000 or 0x00010004 or 0x00010010;
             bool sessionChange = address is 0x00010018 or 0x00010024 or 0x00010028 or 0x00010070 or 0x0D00 or 0x0D18;
             if (((locked || active) && payloadChange || active && sessionChange) &&
-                value != (projected?.GetValueOrDefault(address, ReadRegister(address)) ?? ReadRegister(address)) &&
+                value != (projected != null && projected.TryGetValue(address, out var prior) ? prior : ReadRegister(address)) &&
                 !(address == 0x0D00 && value == 0 && stopping))
             {
                 SendAck(remote, AckWriteReg, reqId, [], 0x8006);
@@ -524,6 +525,15 @@ public sealed class GvcpCameraInstance : IDisposable
             if (address == 0x0001003C) locked = value != 0;
             if (address == 0x0001001C && value == 1) active = true;
             if (address == 0x00010020 && value == 1 && active) stopping = true;
+        }
+        // 只诊断同一控制会话内连续重复的单条软触发，客户端可能合法复用编号。
+        if (count == 1 && BinaryPrimitives.ReadUInt64BigEndian(payload) == 0x0001002C00000001UL)
+        {
+            var sessionId = _streamer.SessionId;
+            if (sessionId != 0 && _lastSoftwareRequest is { } previous && previous.Session == sessionId &&
+                previous.Id == reqId && Stopwatch.GetElapsedTime(previous.Tick).TotalMilliseconds < 500)
+                _log.Info("GVCP", $"Repeated software trigger id={reqId} session={sessionId}", Id);
+            _lastSoftwareRequest = (sessionId, reqId, Stopwatch.GetTimestamp());
         }
         for (int i = 0; i < count; i++)
         {
@@ -839,6 +849,7 @@ public sealed class GvcpCameraInstance : IDisposable
     private void ReleaseControlLocked(string reason)
     {
         _ccp = 0;
+        _lastSoftwareRequest = null;
         _controllerEndpoint = null;
         _regs[0x0001003C] = 0;
         _streamer.IsLocked = false;

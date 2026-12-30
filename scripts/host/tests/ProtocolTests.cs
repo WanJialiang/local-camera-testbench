@@ -42,6 +42,30 @@ public class ProtocolTests
     }
 
     [TestMethod, TestCategory("Integration")]
+    public async Task ReusedSoftwareRequestIdStillAcquiresTwoFrames()
+    {
+        using var logger = new JsonLogger(null);
+        using var reservation = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        int port = ((IPEndPoint)reservation.Client.LocalEndPoint!).Port;
+        reservation.Dispose();
+        using var cam = new GvcpCameraInstance(new CameraConfig(), IPAddress.Loopback,
+            IPAddress.Parse("255.0.0.0"), [2, 0, 0, 0, 0, 1], false, port, logger);
+        using var client = new UdpClient();
+        using var receiver = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        client.Connect(IPAddress.Loopback, port);
+        uint target = (uint)((IPEndPoint)receiver.Client.LocalEndPoint!).Port;
+        Assert.AreEqual((ushort)0, await Command(client, 0x82, 0xA00, 2, 0xD18, 0x7F000001,
+            0xD00, target, 0x10024, 1, 0x10028, 0, 0x1001C, 1));
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        for (int i = 1; i <= 2; i++)
+        {
+            Assert.AreEqual((ushort)0, await Command(client, 0x82, 0x1002C, 1));
+            while (cam.GetStatus().FramesSent < i) await Task.Delay(5, limit.Token);
+        }
+        Assert.AreEqual(2L, cam.GetStatus().FramesAcquired);
+    }
+
+    [TestMethod, TestCategory("Integration")]
     public async Task StopInterruptsLongBatchInterval()
     {
         using var logger = new JsonLogger(null);

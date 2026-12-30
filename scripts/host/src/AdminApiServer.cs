@@ -55,8 +55,7 @@ public sealed class AdminApiServer : IDisposable
                 (ordinary && _requests.Count(item => item.Ordinary) >= 32) ||
                 (path != "/stop" && _requests.Count >= 35))
             {
-                ctx.Response.StatusCode = 503;
-                ctx.Response.Close();
+                await WriteJsonAsync(ctx.Response, 503, new { ok = false, error = "Server busy" });
                 continue;
             }
             _requests.Add((Task.Run(() => HandleRequestAsync(ctx)), ordinary));
@@ -217,7 +216,11 @@ public sealed class AdminApiServer : IDisposable
             await resp.OutputStream.WriteAsync(bytes);
             resp.OutputStream.Close();
         }
-        catch { }
+        catch (Exception ex) when (ex is HttpListenerException or IOException or ObjectDisposedException)
+        {
+            // 停机或客户端断开后响应流可能已经关闭。
+            resp.Abort();
+        }
     }
 
     public void Dispose()
