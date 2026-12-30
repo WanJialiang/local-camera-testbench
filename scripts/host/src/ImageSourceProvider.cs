@@ -116,19 +116,18 @@ public sealed class ImageSourceProvider
                 throw new ArgumentException($"Unsupported source type: {cfg.Type}. Allowed: pattern, file, files, folder, next.");
         }
 
+        // 在提交图像源前检查首张和插队图片。其余文件在实际读取时逐一核对。
+        if (nextPath != null) Probe(nextPath);
         int? autoW = null;
         int? autoH = null;
-        if (resizeMode == "auto")
+        var probePath = singlePath ?? resolvedFiles.FirstOrDefault();
+        if (probePath != null)
         {
-            var probePath = singlePath ?? resolvedFiles.FirstOrDefault();
-            if (probePath is not null)
+            var size = Probe(probePath);
+            if (resizeMode == "auto")
             {
-                var info = Image.Identify(probePath);
-                if (info is not null)
-                {
-                    autoW = ProtocolConstants.AlignWidth(info.Width);
-                    autoH = ProtocolConstants.AlignHeight(info.Height);
-                }
+                autoW = ProtocolConstants.AlignWidth(size.Width);
+                autoH = ProtocolConstants.AlignHeight(size.Height);
             }
         }
 
@@ -212,6 +211,29 @@ public sealed class ImageSourceProvider
         };
     }
 
+    private static (int Width, int Height) Probe(string path)
+    {
+        using var stream = File.OpenRead(path);
+        return InspectImage(stream, path);
+    }
+
+    private static (int Width, int Height) InspectImage(Stream input, string path)
+    {
+        if (input.Length is <= 0 or > 512L * 1024 * 1024)
+            throw new ArgumentException($"Image must be nonempty and at most 512 MiB: {path}");
+        try
+        {
+            var info = Image.Identify(input);
+            if (info == null || info.Width <= 0 || info.Height <= 0 || (long)info.Width * info.Height > 8192L * 8192)
+                throw new ArgumentException($"Unsupported image or input exceeds 64 Mi pixels: {path}");
+            return (info.Width, info.Height);
+        }
+        catch (Exception ex) when (ex is UnknownImageFormatException or InvalidImageContentException)
+        {
+            throw new ArgumentException($"Invalid image: {path}", ex);
+        }
+    }
+
     private FrameData LoadAndConvert(string path, int targetW, int targetH, string pixelFormat, string resizeMode, bool isLocked)
     {
         var mtime = File.GetLastWriteTimeUtc(path).Ticks;
@@ -237,9 +259,7 @@ public sealed class ImageSourceProvider
 
         // 原图先解码再缩放，限制输入像素并复用同一个文件句柄，避免检查后换图。
         using var input = File.OpenRead(path);
-        var info = Image.Identify(input);
-        if (info == null || info.Width <= 0 || info.Height <= 0 || (long)info.Width * info.Height > 8192L * 8192)
-            throw new InvalidDataException($"Unsupported image or input exceeds 64 Mi pixels: {path}");
+        InspectImage(input, path);
         input.Position = 0;
         using var img = Image.Load<Rgb24>(input);
         var origW = img.Width;

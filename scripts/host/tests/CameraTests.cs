@@ -5,6 +5,24 @@ using VirtualCameraHost;
 [TestClass]
 public class CameraTests
 {
+    [TestMethod]
+    public void InvalidImagesDoNotReplacePatternOrConsumeNext()
+    {
+        using var log = new JsonLogger(null);
+        var provider = new ImageSourceProvider("probe", log);
+        var path = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllText(path, "invalid image");
+            Assert.ThrowsException<ArgumentException>(() => provider.Configure(
+                new ImageSourceConfig { Type = "file", Path = path, ResizeMode = "fit" }, false));
+            Assert.ThrowsException<ArgumentException>(() => provider.Configure(
+                new ImageSourceConfig { Type = "next", Next = path }, false));
+            Assert.IsTrue(provider.GetNextFrame(64, 64, "Mono8", 1, 1, false).IsPattern);
+        }
+        finally { File.Delete(path); }
+    }
+
     [TestMethod, TestCategory("Performance")]
     public void LargeRgbFramesEvictOldestAndPreservePixels()
     {
