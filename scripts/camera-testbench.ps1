@@ -495,7 +495,7 @@ if ($Action -eq 'load') {
 
 if ($Action -eq 'trigger') {
     if ($Count -lt 1 -or $Count -gt 1000 -or $IntervalMs -lt 0) { throw 'Invalid trigger count or interval.' }
-    $trigTimeout = [int][Math]::Min([int]::MaxValue, [Math]::Max(15, [Math]::Ceiling(([double]$Count * [Math]::Max($IntervalMs, 100)) / 1000.0) + 15))
+    $trigTimeout = [int][Math]::Min(2147483, [Math]::Max(15, [Math]::Ceiling(([double]$Count * ($IntervalMs + 1000.0)) / 1000.0) + 15))
     Write-JsonOut (Invoke-AdminApi -Method POST -Route "/cameras/$Camera/trigger" -Body ([ordered]@{ count = $Count; intervalMs = $IntervalMs }) -TimeoutSec $trigTimeout)
     exit 0
 }

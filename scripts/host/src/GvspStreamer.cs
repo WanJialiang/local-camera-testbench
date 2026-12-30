@@ -87,6 +87,14 @@ public sealed class GvspStreamer : IDisposable
         }
     }
     public bool IsAcquiring { get { lock (_sync) return _session != null; } }
+    private TaskCompletionSource? _sessionEnding;
+
+    // 仅暴露异步结束通知，避免在会话锁中触发 HTTP 层的同步取消回调。
+    internal (long Id, Task Ending) CaptureSession()
+    {
+        lock (_sync) return (_session?.Id ?? 0, _sessionEnding?.Task ?? Task.CompletedTask);
+    }
+
     public long SessionId { get { lock (_sync) return _session?.Id ?? 0; } }
     public string AcquisitionState
     {
@@ -128,6 +136,7 @@ public sealed class GvspStreamer : IDisposable
                 _ => long.MaxValue
             };
             var session = new AcquisitionSession(++_sessionId, TriggerMode == 0, TriggerSource, budget);
+            _sessionEnding = new(TaskCreationOptions.RunContinuationsAsynchronously);
             _session = session;
             session.Worker = Task.Run(() => RunSessionAsync(session, budget));
         }
@@ -142,6 +151,7 @@ public sealed class GvspStreamer : IDisposable
             // 重复普通停止不能延长首个截止时间，断连仍可升级为立即中止。
             if (session.Stopping && !abort) return;
             session.Stopping = true;
+            _sessionEnding?.TrySetResult();
             session.Triggers.Writer.TryComplete();
             // 令牌仅供本发送任务等待使用，没有外部回调；不在控制路径等待任务。
             session.Stop.Cancel();
@@ -330,6 +340,8 @@ public sealed class GvspStreamer : IDisposable
                 if (ReferenceEquals(_session, session))
                 {
                     _faulted = session.Faulted;
+                    _sessionEnding?.TrySetResult();
+                    _sessionEnding = null;
                     _session = null;
                 }
                 session.Dispose();

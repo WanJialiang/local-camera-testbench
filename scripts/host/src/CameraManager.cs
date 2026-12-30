@@ -353,7 +353,11 @@ public sealed class CameraManager : IDisposable
                 aliases = _addedAliases.ToList();
                 _addedAliases.Clear();
             }
-            foreach (var cam in cams) cam.Dispose();
+            foreach (var cam in cams)
+            {
+                try { cam.Dispose(); }
+                catch (Exception ex) { _log.Error("CAM", $"Dispose failed for {cam.Id}: {ex.Message}"); }
+            }
             if (OperatingSystem.IsLinux())
             {
                 foreach (var ip in aliases)

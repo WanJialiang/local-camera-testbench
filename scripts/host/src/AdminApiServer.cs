@@ -15,6 +15,8 @@ public sealed class AdminApiServer : IDisposable
     private readonly string? _runId;
     private readonly CancellationTokenSource _cts = new();
     private Task? _loopTask;
+    private const int MaxBodyBytes = 1024 * 1024;
+    private readonly List<(Task Work, bool Ordinary)> _requests = new();
 
     public AdminApiServer(int port, CameraManager manager, JsonLogger log, Action requestStop, string? runId = null)
     {
@@ -45,7 +47,19 @@ public sealed class AdminApiServer : IDisposable
             catch (HttpListenerException) { break; }
             catch (ObjectDisposedException) { break; }
 
-            _ = Task.Run(() => HandleRequestAsync(ctx));
+            // 准入和任务列表仅由监听循环维护，保留状态查询和停止的处理名额。
+            _requests.RemoveAll(item => item.Work.IsCompleted);
+            var path = ctx.Request.Url?.AbsolutePath.TrimEnd('/');
+            bool ordinary = path is not ("/status" or "/stop");
+            if (ct.IsCancellationRequested || _requests.Count >= 36 ||
+                (ordinary && _requests.Count(item => item.Ordinary) >= 32) ||
+                (path != "/stop" && _requests.Count >= 35))
+            {
+                ctx.Response.StatusCode = 503;
+                ctx.Response.Close();
+                continue;
+            }
+            _requests.Add((Task.Run(() => HandleRequestAsync(ctx)), ordinary));
         }
     }
 
@@ -77,7 +91,8 @@ public sealed class AdminApiServer : IDisposable
             if (method == "POST" && path == "/stop")
             {
                 await WriteJsonAsync(resp, 200, new { ok = true, pid = Environment.ProcessId, stopping = true });
-                _ = Task.Run(async () => { await Task.Delay(120); _requestStop(); });
+                _cts.Cancel();
+                _requestStop();
                 return;
             }
 
@@ -118,8 +133,8 @@ public sealed class AdminApiServer : IDisposable
 
                     case "trigger":
                         var trig = await ReadJsonAsync<TriggerRequest>(req) ?? new TriggerRequest();
-                        var fired = await cam.TriggerAsync(trig.Count, trig.IntervalMs, _cts.Token);
-                        await WriteJsonAsync(resp, 200, new { ok = true, camera = camId, fired, status = cam.GetStatus() });
+                        var (fired, reason) = await cam.TriggerBatchAsync(trig.Count, trig.IntervalMs, _cts.Token);
+                        await WriteJsonAsync(resp, 200, new { ok = true, camera = camId, fired, requested = trig.Count, completed = fired == trig.Count, reason, status = cam.GetStatus() });
                         return;
 
                     case "config":
@@ -138,6 +153,11 @@ public sealed class AdminApiServer : IDisposable
 
             await WriteJsonAsync(resp, 404, new { ok = false, error = $"Route not found: {method} {path}" });
         }
+        catch (InvalidDataException ex)
+        {
+            await WriteJsonAsync(resp, 413, new { ok = false, error = ex.Message });
+        }
+        catch (OperationCanceledException) when (_cts.IsCancellationRequested) { resp.Abort(); }
         catch (KeyNotFoundException ex)
         {
             await WriteJsonAsync(resp, 404, new { ok = false, error = ex.Message });
@@ -166,10 +186,21 @@ public sealed class AdminApiServer : IDisposable
         Cameras = _manager.ListStatuses()
     };
 
-    private static async Task<T?> ReadJsonAsync<T>(HttpListenerRequest req)
+    private async Task<T?> ReadJsonAsync<T>(HttpListenerRequest req)
     {
-        using var reader = new StreamReader(req.InputStream, req.ContentEncoding ?? Encoding.UTF8);
-        var body = await reader.ReadToEndAsync();
+        if (req.ContentLength64 > MaxBodyBytes) throw new InvalidDataException("Request body exceeds 1 MiB.");
+        using var buffer = new MemoryStream();
+        var chunk = new byte[8192];
+        int size;
+        while ((size = await req.InputStream.ReadAsync(chunk, _cts.Token)) > 0)
+        {
+            if (buffer.Length + size > MaxBodyBytes) throw new InvalidDataException("Request body exceeds 1 MiB.");
+            buffer.Write(chunk, 0, size);
+        }
+        _cts.Token.ThrowIfCancellationRequested();
+        buffer.Position = 0;
+        using var reader = new StreamReader(buffer, req.ContentEncoding ?? Encoding.UTF8);
+        var body = reader.ReadToEnd();
         if (string.IsNullOrWhiteSpace(body)) return default;
         return JsonSerializer.Deserialize<T>(body, JsonLogger.JsonOptions);
     }
@@ -192,8 +223,14 @@ public sealed class AdminApiServer : IDisposable
     public void Dispose()
     {
         _cts.Cancel();
-        try { _listener.Stop(); _listener.Close(); } catch { }
-        try { _loopTask?.Wait(300); } catch { }
+        _listener.Close();
+        _loopTask?.GetAwaiter().GetResult();
+        var pending = Task.WhenAll(_requests.Select(item => item.Work));
+        if (!pending.Wait(TimeSpan.FromSeconds(5)))
+        {
+            _log.Warn("ADMIN", "Requests still draining after 5 seconds");
+            pending.GetAwaiter().GetResult();
+        }
         _cts.Dispose();
     }
 }

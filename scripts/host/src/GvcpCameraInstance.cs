@@ -241,22 +241,35 @@ public sealed class GvcpCameraInstance : IDisposable
     }
 
     public async Task<int> TriggerAsync(int count, int intervalMs, CancellationToken ct = default)
+        => (await TriggerBatchAsync(count, intervalMs, ct)).Fired;
+
+    internal async Task<(int Fired, string Reason)> TriggerBatchAsync(int count, int intervalMs, CancellationToken ct)
     {
-        var fired = 0;
         if (count is < 1 or > 1000 || intervalMs < 0) throw new ArgumentException("Invalid trigger count or interval.");
-        var sessionId = _streamer.SessionId;
-        var n = count;
-        for (int i = 0; i < n && !ct.IsCancellationRequested; i++)
+        var (sessionId, ending) = _streamer.CaptureSession();
+        var fired = 0;
+        try
         {
-            if (sessionId == 0 || _streamer.SessionId != sessionId) break;
-            if (await _streamer.FireHardwareTriggerAsync(sessionId)) fired++;
-            if (i + 1 < n && intervalMs > 0)
+            for (int i = 0; i < count; i++)
             {
-                try { await Task.Delay(intervalMs, ct); }
-                catch (OperationCanceledException) { break; }
+                ct.ThrowIfCancellationRequested();
+                if (ending.IsCompleted) return (fired, "acquisition_stopped");
+                var rejected = _streamer.TryTrigger(1, sessionId, out var result);
+                if (rejected != null) return (fired, rejected);
+                if (await result.WaitAsync(ct)) fired++;
+                if (i + 1 == count || intervalMs == 0) continue;
+
+                // 等待下次脉冲，采集结束或宿主退出均应及时唤醒。
+                try
+                {
+                    await ending.WaitAsync(TimeSpan.FromMilliseconds(intervalMs), ct);
+                    return (fired, "acquisition_stopped");
+                }
+                catch (TimeoutException) { /* 已到下一次脉冲时间 */ }
             }
         }
-        return fired;
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { return (fired, "host_stopping"); }
+        return (fired, fired == count ? "completed" : "frame_failed");
     }
 
     public void ApplyFault(FaultRequest req)
