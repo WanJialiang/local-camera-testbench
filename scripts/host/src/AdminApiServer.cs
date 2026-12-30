@@ -47,6 +47,8 @@ public sealed class AdminApiServer : IDisposable
             catch (HttpListenerException) { break; }
             catch (ObjectDisposedException) { break; }
 
+            // 上传中断时禁用连接复用，否则 Linux 会逐个等待未完成的请求体。
+            if (ctx.Request.HasEntityBody) ctx.Response.KeepAlive = false;
             // 准入和任务列表仅由监听循环维护，保留状态查询和停止的处理名额。
             _requests.RemoveAll(item => item.Work.IsCompleted);
             var path = ctx.Request.Url?.AbsolutePath.TrimEnd('/');
@@ -156,7 +158,11 @@ public sealed class AdminApiServer : IDisposable
         {
             await WriteJsonAsync(resp, 413, new { ok = false, error = ex.Message });
         }
-        catch (OperationCanceledException) when (_cts.IsCancellationRequested) { resp.Abort(); }
+        catch (Exception ex) when (_cts.IsCancellationRequested &&
+            ex is OperationCanceledException or IOException or HttpListenerException or ObjectDisposedException)
+        {
+            // 宿主中止未完成的请求体，连接已关闭，无需再写错误响应。
+        }
         catch (KeyNotFoundException ex)
         {
             await WriteJsonAsync(resp, 404, new { ok = false, error = ex.Message });
