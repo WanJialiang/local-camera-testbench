@@ -378,7 +378,7 @@ if ($Action -eq 'start') {
     $state = [pscustomobject][ordered]@{
         schemaVersion=1; runId=$runId; adminPort=$AdminPort; distroName=$DistroName
         windowsWslPid=$null; windowsStartedAt=$null; linuxHostPid=$null; linuxIdentity=$null
-        binaryPath=$WslBinPath; binarySha256=$hostSha; buildVersion=$null
+        resourceLog=$logPathWin; binaryPath=$WslBinPath; binarySha256=$hostSha; buildVersion=$null
         status='Starting'; startedAt=(Get-Date).ToUniversalTime().ToString('o')
     }
     # 直接调用 Linux 命令并校验 SHA-256，避免 sh -c 引号注入及等长重编译漏更新
@@ -602,7 +602,7 @@ if ($Action -eq 'stop') {
     if ((Test-OwnedInstance $state) -ne 'Stopped') { throw 'Target exit not confirmed.' }
     $state | Add-Member -NotePropertyName 'aliasCleanupPending' -NotePropertyValue $forced -Force
     $state.status = 'Stopped'; Save-InstanceState $state
-    Write-JsonOut @{ok=$true; forced=$forced; adminPort=$AdminPort; aliasCleanupPending=$forced}
+    Write-JsonOut @{ok=$true; forced=$forced; adminPort=$AdminPort; aliasCleanupPending=$forced; resourceLog=(Join-Path $RunRoot "$($state.runId)/events.jsonl")}
     exit 0
 }
 } finally {

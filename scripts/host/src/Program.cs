@@ -87,7 +87,11 @@ internal static class Program
 
         try
         {
-            using var manager = new CameraManager(log);
+            // 文件锁随进程退出由内核释放，覆盖不同管理端口及 CLI 直接启动。
+            using var instanceLock = OperatingSystem.IsLinux()
+                ? new FileStream("/run/local-camera-testbench.lock", FileMode.OpenOrCreate,
+                    FileAccess.ReadWrite, FileShare.None) : null;
+            using var manager = new CameraManager(log, runId);
             foreach (var camCfg in hostCfg.Cameras)
             {
                 manager.AddCamera(camCfg);

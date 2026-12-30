@@ -29,9 +29,13 @@ public sealed class CameraManager : IDisposable
     public int PrefixLength { get; }
     public byte[] BaseMac { get; }
 
-    public CameraManager(JsonLogger log)
+    private readonly int? _previousMtu;
+    private readonly string? _runId;
+
+    public CameraManager(JsonLogger log, string? runId = null)
     {
         _log = log;
+        _runId = runId;
         var (ifName, ip, mask, mac) = DetectPrimaryInterface();
         InterfaceName = ifName;
         PrimaryIp = ip;
@@ -41,7 +45,14 @@ public sealed class CameraManager : IDisposable
 
         if (OperatingSystem.IsLinux())
         {
-            TryRunIp($"link set {InterfaceName} mtu 1500");
+            if (InterfaceName != "eth0" || Environment.GetEnvironmentVariable("WSL_DISTRO_NAME") != "vcam-alpine")
+                throw new InvalidOperationException("Expected vcam-alpine eth0 for Linux network changes.");
+            var mtu = int.Parse(File.ReadAllText("/sys/class/net/eth0/mtu"));
+            if (mtu < 1500)
+            {
+                if (!TryRunIp("link set eth0 mtu 1500")) throw new InvalidOperationException("Cannot configure eth0 MTU.");
+                _previousMtu = mtu;
+            }
         }
 
         // 共享的 0.0.0.0:3956 广播发现监听，向所有虚拟相机实例分发 DISCOVERY_CMD
@@ -89,10 +100,12 @@ public sealed class CameraManager : IDisposable
                 if (isAlias && OperatingSystem.IsLinux())
                 {
                     // add 不覆盖系统已有地址；只有成功创建的别名才由本实例回收。
+                    RecordAlias(ip.ToString(), "adding");
                     if (!TryRunIp($"addr add {ip}/{PrefixLength} dev {InterfaceName}"))
                         throw new InvalidOperationException($"Failed to add IP alias {ip}/{PrefixLength}.");
                     ownedAlias = true;
                     _addedAliases.Add(ip.ToString());
+                    RecordAlias(ip.ToString(), "created");
                 }
                 var instance = new GvcpCameraInstance(cfg, ip, SubnetMask, mac, ownedAlias, GvcpPort, _log);
                 lock (_sync) _cameras.Add(cfg.Id, instance);
@@ -100,8 +113,7 @@ public sealed class CameraManager : IDisposable
             }
             catch
             {
-                if (ownedAlias && TryRunIp($"addr del {ip}/{PrefixLength} dev {InterfaceName}"))
-                    _addedAliases.Remove(ip.ToString());
+                if (ownedAlias) ReleaseAlias(ip.ToString());
                 throw;
             }
         }
@@ -120,9 +132,8 @@ public sealed class CameraManager : IDisposable
             if (removed.IsAlias)
             {
                 var ip = removed.Ip.ToString();
-                if (!TryRunIp($"addr del {ip}/{PrefixLength} dev {InterfaceName}"))
+                if (!ReleaseAlias(ip))
                     throw new InvalidOperationException($"Failed to remove owned alias {ip}.");
-                _addedAliases.Remove(ip);
             }
             _log.Info("CAM", $"Removed camera '{id}'", id);
             return true;
@@ -150,9 +161,16 @@ public sealed class CameraManager : IDisposable
     {
         if (!string.IsNullOrWhiteSpace(requested) && !string.Equals(requested, "auto", StringComparison.OrdinalIgnoreCase))
         {
-            var parsed = IPAddress.Parse(requested.Trim());
-            if (parsed.AddressFamily != AddressFamily.InterNetwork) throw new ArgumentException("Camera IP must be IPv4.");
-            return (parsed, !parsed.Equals(PrimaryIp));
+            if (!IPAddress.TryParse(requested.Trim(), out var parsed) || parsed.AddressFamily != AddressFamily.InterNetwork) throw new ArgumentException("Camera IP must be IPv4.");
+            if (parsed.Equals(PrimaryIp)) return (parsed, false);
+            var address = IpToUInt32(parsed);
+            var subnet = IpToUInt32(SubnetMask);
+            var network = IpToUInt32(PrimaryIp) & subnet;
+            if ((address & subnet) != network || address == network || address == network + 1 ||
+                address == (network | ~subnet) || NetworkInterface.GetAllNetworkInterfaces()
+                    .Any(adapter => adapter.GetIPProperties().UnicastAddresses.Any(entry => entry.Address.Equals(parsed))))
+                throw new ArgumentException("Camera IP must be an unused host in the camera subnet.");
+            return (parsed, true);
         }
 
         // 第一台相机复用 eth0 主 IP，后续相机自动挂载同网段空闲别名 IP
@@ -170,7 +188,7 @@ public sealed class CameraManager : IDisposable
         var net = IpToUInt32(PrimaryIp) & mask;
         var bcast = net | ~mask;
 
-        for (uint host = 201; net + host < bcast; host++)
+        for (uint host = bcast - net > 201 ? 201u : 2u; host < bcast - net; host++)
         {
             var candidate = net + host;
             if (!used.Contains(candidate) && candidate != IpToUInt32(PrimaryIp) && candidate != net + 1)
@@ -286,6 +304,29 @@ public sealed class CameraManager : IDisposable
         return ("lo", IPAddress.Loopback, IPAddress.Parse("255.0.0.0"), [0x02, 0x56, 0x43, 0x41, 0x4D, 0x01]);
     }
 
+    // 沿用逐行落盘的运行日志，异常退出后的记录仅供核对，禁止据此自动删除地址。
+    private void RecordAlias(string ip, string state)
+    {
+        _log.Info("ALIAS", $"{ip}/{PrefixLength} {state}", data: new()
+        {
+            ["runId"] = _runId, ["pid"] = Environment.ProcessId,
+            ["interface"] = InterfaceName, ["prefix"] = PrefixLength,
+            ["ip"] = ip, ["state"] = state
+        });
+    }
+
+    private bool ReleaseAlias(string ip)
+    {
+        if (!_addedAliases.Contains(ip)) return false;
+        var present = NetworkInterface.GetAllNetworkInterfaces().Any(adapter =>
+            adapter.Name == InterfaceName && adapter.GetIPProperties().UnicastAddresses.Any(entry =>
+                entry.Address.ToString() == ip && entry.PrefixLength == PrefixLength));
+        bool removed = present && TryRunIp($"addr del {ip}/{PrefixLength} dev {InterfaceName}");
+        RecordAlias(ip, removed ? "released" : "pending");
+        if (removed) _addedAliases.Remove(ip);
+        return removed;
+    }
+
     private bool TryRunIp(string args)
     {
         try
@@ -297,7 +338,13 @@ public sealed class CameraManager : IDisposable
                 UseShellExecute = false
             });
             if (p is null) return false;
-            p.WaitForExit(3000);
+            if (!p.WaitForExit(3000))
+            {
+                _log.Warn("NET", $"ip {args} timed out, verify interface state");
+                if (!p.HasExited) p.Kill();
+                p.WaitForExit();
+                return false;
+            }
             if (p.ExitCode != 0)
             {
                 _log.Warn("NET", $"`ip {args}` exited {p.ExitCode}: {p.StandardError.ReadToEnd().Trim()}");
@@ -351,7 +398,6 @@ public sealed class CameraManager : IDisposable
                 cams = _cameras.Values.ToList();
                 _cameras.Clear();
                 aliases = _addedAliases.ToList();
-                _addedAliases.Clear();
             }
             foreach (var cam in cams)
             {
@@ -362,7 +408,12 @@ public sealed class CameraManager : IDisposable
             {
                 foreach (var ip in aliases)
                 {
-                    TryRunIp($"addr del {ip}/{PrefixLength} dev {InterfaceName}");
+                    try { ReleaseAlias(ip); }
+                    catch (Exception ex) { _log.Error("NET", $"Alias {ip} pending: {ex.Message}"); }
+                }
+                if (_previousMtu.HasValue && File.ReadAllText("/sys/class/net/eth0/mtu").Trim() == "1500")
+                {
+                    TryRunIp($"link set eth0 mtu {_previousMtu}");
                 }
             }
             _cts.Dispose();
