@@ -45,6 +45,8 @@ public sealed class GvcpCameraInstance : IDisposable
     private IPEndPoint? _controllerEndpoint;
     private long _lastControllerTick;
     private (long Session, ushort Id, long Tick)? _lastSoftwareRequest;
+    private long _repeatedSoftwareRequests;
+    private long _rejectedSoftwareRequests;
     private bool _packetDelayExplicit;
 
     public string Id => _cfg.Id;
@@ -119,6 +121,8 @@ public sealed class GvcpCameraInstance : IDisposable
                 Height = cfg.Height,
                 PixelFormat = cfg.PixelFormat,
                 FrameRate = cfg.Fps,
+                ResendFrameCount = cfg.ResendFrameCount,
+                FrameLogInterval = cfg.FrameLogInterval,
                 TriggerMode = _regs[0x00010024],
                 TriggerSource = _regs[0x00010028],
                 AcquisitionMode = _regs[0x00010018],
@@ -320,6 +324,10 @@ public sealed class GvcpCameraInstance : IDisposable
                 ExposureUs = _regs.GetValueOrDefault(0x00010030u),
                 Gain = (int)_regs.GetValueOrDefault(0x00010034u),
                 FramesSent = _streamer.FramesSent,
+                RepeatedSoftwareRequests = _repeatedSoftwareRequests,
+                RejectedSoftwareRequests = _rejectedSoftwareRequests,
+                ResendFrameCount = _streamer.ResendFrameCount,
+                FrameLogInterval = _streamer.FrameLogInterval,
                 FramesAcquired = _streamer.FramesAcquired,
                 AcquisitionFrameCount = _streamer.AcquisitionFrameCount,
                 PacketDelay = _streamer.PacketDelay,
@@ -532,7 +540,10 @@ public sealed class GvcpCameraInstance : IDisposable
             var sessionId = _streamer.SessionId;
             if (sessionId != 0 && _lastSoftwareRequest is { } previous && previous.Session == sessionId &&
                 previous.Id == reqId && Stopwatch.GetElapsedTime(previous.Tick).TotalMilliseconds < 500)
+            {
+                _repeatedSoftwareRequests++;
                 _log.Info("GVCP", $"Repeated software trigger id={reqId} session={sessionId}", Id);
+            }
             _lastSoftwareRequest = (sessionId, reqId, Stopwatch.GetTimestamp());
         }
         for (int i = 0; i < count; i++)
@@ -726,7 +737,10 @@ public sealed class GvcpCameraInstance : IDisposable
             case 0x0001002C:
                 // SDK 写命令的 ACK 与实际触发准入分开，不能阻塞等待图像完成。
                 if (val == 1 && _streamer.TryTrigger(0, _streamer.SessionId, out _) is string rejected)
+                {
+                    _rejectedSoftwareRequests++;
                     _log.Warn("GVCP", $"Software trigger rejected: {rejected}", Id);
+                }
                 break;
 
             case 0x00010038:

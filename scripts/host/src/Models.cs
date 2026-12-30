@@ -21,6 +21,8 @@ public sealed class CameraConfig
     public int Height { get; set; } = 480;
     public string PixelFormat { get; set; } = "Mono8";
     public double Fps { get; set; } = 10.0;
+    public int ResendFrameCount { get; set; } = 1;
+    public int FrameLogInterval { get; set; } = 1;
     public string TriggerMode { get; set; } = "Off";
     public string TriggerSource { get; set; } = "Software";
     public double ExposureUs { get; set; } = 10000.0;
@@ -97,6 +99,10 @@ public sealed class CameraStatus
     public double ExposureUs { get; set; }
     public int Gain { get; set; }
     public long FramesSent { get; set; }
+    public long RepeatedSoftwareRequests { get; set; }
+    public long RejectedSoftwareRequests { get; set; }
+    public int ResendFrameCount { get; set; }
+    public int FrameLogInterval { get; set; }
     public long FramesAcquired { get; set; }
     public uint AcquisitionFrameCount { get; set; } = 1;
     public uint PacketDelay { get; set; }
@@ -219,6 +225,10 @@ public static class ProtocolConstants
             throw new ArgumentException($"Width must be {MinWidth}..{MaxWidth} and a multiple of 4 (got {cfg.Width}).");
         if (cfg.Height < MinHeight || cfg.Height > MaxHeight || cfg.Height % 2 != 0)
             throw new ArgumentException($"Height must be {MinHeight}..{MaxHeight} and a multiple of 2 (got {cfg.Height}).");
+        if (cfg.ResendFrameCount is < 1 or > 2)
+            throw new ArgumentException("ResendFrameCount must be 1 or 2.");
+        if (cfg.FrameLogInterval < 1)
+            throw new ArgumentException("FrameLogInterval must be positive.");
         if (cfg.Fps < 0.2 || cfg.Fps > 120.0)
             throw new ArgumentException($"Fps must be 0.2..120 (got {cfg.Fps}).");
         cfg.PixelFormat = NormalizePixelFormat(cfg.PixelFormat);

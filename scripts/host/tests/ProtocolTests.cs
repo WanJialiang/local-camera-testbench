@@ -63,6 +63,10 @@ public class ProtocolTests
             while (cam.GetStatus().FramesSent < i) await Task.Delay(5, limit.Token);
         }
         Assert.AreEqual(2L, cam.GetStatus().FramesAcquired);
+        Assert.AreEqual(0L, cam.GetStatus().RejectedSoftwareRequests);
+        Assert.AreEqual((ushort)0, await Command(client, 0x82, 0x10020, 1));
+        Assert.AreEqual((ushort)0, await Command(client, 0x82, 0x1002C, 1));
+        Assert.AreEqual(1L, cam.GetStatus().RejectedSoftwareRequests);
     }
 
     [TestMethod, TestCategory("Integration")]
@@ -160,6 +164,42 @@ public class ProtocolTests
             CollectionAssert.AreEqual(original, (await receiver.ReceiveAsync(timeout.Token)).Buffer);
         streamer.StopAcquisition();
     }
+    [TestMethod, TestCategory("Integration")]
+    public async Task DelayedResendPreservesPreviousPatternAndFaults()
+    {
+        using var logger = new JsonLogger(null);
+        using var receiver = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        var faults = new FaultController();
+        using var streamer = new GvspStreamer("history", IPAddress.Loopback,
+            new ImageSourceProvider("history", logger), faults, logger)
+        {
+            Width = 64, Height = 64, DestIp = IPAddress.Loopback, PacketDelay = 0,
+            DestPort = ((IPEndPoint)receiver.Client.LocalEndPoint!).Port,
+            TriggerMode = 1, TriggerSource = 1, ResendFrameCount = 2, FrameLogInterval = 3
+        };
+        streamer.StartAcquisition();
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        List<byte[]> previous = [];
+        for (int i = 1; i <= 6; i++)
+        {
+            if (i == 2) faults.Apply(new FaultRequest { Fault = "drop-packet", Count = 1 });
+            Assert.IsTrue(await streamer.FireHardwareTriggerAsync(streamer.SessionId));
+            var packets = new List<byte[]>();
+            do { packets.Add((await receiver.ReceiveAsync(limit.Token)).Buffer); }
+            while (packets[^1][4] != 2);
+            Assert.AreEqual(i == 2 ? 4 : 5, packets.Count);
+            if (i > 1)
+            {
+                streamer.QueueResend((ushort)(i - 1), 0, 4);
+                foreach (var original in previous)
+                    CollectionAssert.AreEqual(original, (await receiver.ReceiveAsync(limit.Token)).Buffer);
+            }
+            previous = packets;
+        }
+        Assert.AreEqual(6L, streamer.FramesSent);
+        Assert.AreEqual(4, logger.Tail(100).Count(entry => entry.Message.StartsWith("Sent frame ")));
+    }
+
     [TestMethod, TestCategory("Phase5"), TestCategory("Integration")]
     public async Task DoubleBufferKeepsLastPacketSnapshotAcrossFrames()
     {

@@ -22,7 +22,6 @@ public sealed class GvspStreamer : IDisposable
     private bool _disposed;
     private bool _faulted;
     private long _streamEpoch;
-    private long _lastEpoch;
     // 测试包和重传在独立有界队列等待发送锁，避免阻塞 GVCP 接收。
     private readonly Channel<Action> _controlPackets = Channel.CreateBounded<Action>(16);
     private readonly Task _controlWorker;
@@ -35,18 +34,15 @@ public sealed class GvspStreamer : IDisposable
 
     // 复用单帧发包缓冲；重传直接基于上一帧原图按 packetId 现算偏移，避免每包堆分配
     private byte[] _sendBuf = new byte[8 + 8192];
-    private ushort _lastBlockId;
-    private byte[]? _lastImageBytes;
-    private byte[]? _patternWork;
-    private bool _lastWasPattern;
-    private int _lastWidth;
-    private int _lastHeight;
-    private int _lastMaxChunk;
-    private string _lastPixelFormat = "Mono8";
-    private ulong _lastTicks;
-    private uint _lastTrailerPacketId;
-    private readonly HashSet<uint> _intentionallyDropped = new();
+    private readonly record struct ResendFrame(long Epoch, ushort BlockId, byte[] Image, bool Pattern,
+        int Width, int Height, int MaxChunk, uint PixelFormat, ulong Ticks, uint TrailerId, int Dropped);
 
+    private ResendFrame? _latest;
+    private ResendFrame? _previous;
+    private byte[]? _patternWork;
+
+    public int ResendFrameCount { get; init; } = 1;
+    public int FrameLogInterval { get; init; } = 1;
     public int SourcePort { get; }
     public int Width { get; set; } = 640;
     public int Height { get; set; } = 480;
@@ -242,33 +238,36 @@ public sealed class GvspStreamer : IDisposable
         var resent = 0;
         lock (_txSync)
         {
-            if (epoch != Interlocked.Read(ref _streamEpoch) || epoch != _lastEpoch || blockId != _lastBlockId || _lastImageBytes is null || _lastMaxChunk <= 0)
+            var candidate = _latest?.BlockId == blockId ? _latest : _previous;
+            if (candidate is not { } frame || frame.BlockId != blockId ||
+                frame.Epoch != epoch || epoch != Interlocked.Read(ref _streamEpoch))
             {
-                _log.Info("GVSP", $"Resend cache miss request block={blockId} epoch={epoch}, last block={_lastBlockId} epoch={_lastEpoch}, current epoch={Interlocked.Read(ref _streamEpoch)}", _cameraId);
+                _log.Info("GVSP", $"Resend cache miss request block={blockId} epoch={epoch}", _cameraId);
                 return 0;
             }
-            var image = _lastImageBytes;
-            var maxChunk = _lastMaxChunk;
-            var trailerPid = _lastTrailerPacketId;
-            var pixelFormatCode = ProtocolConstants.PixelFormatCode(_lastPixelFormat);
+            var image = frame.Image;
+            var maxChunk = frame.MaxChunk;
+            var trailerPid = frame.TrailerId;
+            if (firstPacketId > trailerPid) return 0;
             var end = Math.Min(Math.Min(lastPacketId, trailerPid), firstPacketId + 512);
             EnsureSendBuffer(Math.Max(44, 8 + maxChunk));
 
             for (uint pid = firstPacketId; pid <= end; pid++)
             {
                 if (epoch != Interlocked.Read(ref _streamEpoch)) break;
-                if (_intentionallyDropped.Contains(pid)) continue;
+                // 注入的丢包区间从第二个数据包开始，重传时保留每帧各自的故障。
+                if (pid >= 2 && pid - 2 < frame.Dropped) continue;
                 try
                 {
                     if (pid == 0)
                     {
-                        WriteLeader(_sendBuf, blockId, _lastTicks, pixelFormatCode, _lastWidth, _lastHeight);
+                        WriteLeader(_sendBuf, blockId, frame.Ticks, frame.PixelFormat, frame.Width, frame.Height);
                         _udp.Send(_sendBuf, 44, dest);
                         resent++;
                     }
                     else if (pid == trailerPid)
                     {
-                        WriteTrailer(_sendBuf, blockId, pid, _lastHeight);
+                        WriteTrailer(_sendBuf, blockId, pid, frame.Height);
                         _udp.Send(_sendBuf, 16, dest);
                         resent++;
                     }
@@ -436,7 +435,6 @@ public sealed class GvspStreamer : IDisposable
             {
                 if (ct.IsCancellationRequested || epoch != Interlocked.Read(ref _streamEpoch)) return FrameResult.Cancelled;
                 EnsureSendBuffer(Math.Max(44, 8 + maxChunk));
-                HashSet<uint>? droppedPackets = dropCount > 0 ? new() : null;
 
                 // 1. GVSP Data Leader (44 bytes)
                 WriteLeader(_sendBuf, blockId, ticks, pixelFormatCode, w, h);
@@ -455,7 +453,6 @@ public sealed class GvspStreamer : IDisposable
                     // 若注入丢包故障，从第 2 个 Payload 包开始跳过 dropCount 个包
                     if (dropCount > 0 && packetId >= 2 && droppedCount < dropCount)
                     {
-                        droppedPackets!.Add(packetId);
                         droppedCount++;
                     }
                     else
@@ -465,10 +462,12 @@ public sealed class GvspStreamer : IDisposable
 
                     offset += chunk;
                     packetId++;
-                    while (Stopwatch.GetTimestamp() - pStart < paceTicks)
+                    // 每轮只读取一次单调时钟，保留原有 SDK 节拍及取消检查。
+                    var deadline = pStart + paceTicks;
+                    long remainingTicks;
+                    while ((remainingTicks = deadline - Stopwatch.GetTimestamp()) > 0)
                     {
                         if (abort.IsCancellationRequested) return FrameResult.Cancelled;
-                        var remainingTicks = paceTicks - (Stopwatch.GetTimestamp() - pStart);
                         if (remainingTicks >= Stopwatch.Frequency / 1000)
                         {
                             if (abort.WaitHandle.WaitOne(1)) return FrameResult.Cancelled;
@@ -485,26 +484,19 @@ public sealed class GvspStreamer : IDisposable
                 WriteTrailer(_sendBuf, blockId, packetId, h);
                 _udp.Send(_sendBuf, 16, dest);
 
-                _intentionallyDropped.Clear();
-                if (droppedPackets != null) _intentionallyDropped.UnionWith(droppedPackets);
-                _lastEpoch = epoch;
-                _lastBlockId = blockId;
-                // 仅在发帧完整且持发送锁时交换：重传仍持有旧图像时不得覆盖旧缓冲。
-                if (_lastWasPattern)
-                    _patternWork = _lastImageBytes;
-                else if (frame.IsPattern)
-                    _patternWork = null;
-                _lastImageBytes = image;
-                _lastWasPattern = frame.IsPattern;
-                _lastWidth = w;
-                _lastHeight = h;
-                _lastMaxChunk = maxChunk;
-                _lastPixelFormat = fmt;
-                _lastTicks = ticks;
-                _lastTrailerPacketId = packetId;
+                // 只有完成发送后才能轮换。仅复用已淘汰的动态图，避免重传读到新帧。
+                bool keepLatest = ResendFrameCount == 2 && _latest?.Epoch == epoch;
+                var evicted = keepLatest ? _previous : _latest;
+                _previous = keepLatest ? _latest : null;
+                _latest = new ResendFrame(epoch, blockId, image, frame.IsPattern, w, h,
+                    maxChunk, pixelFormatCode, ticks, packetId, droppedCount);
+                _patternWork = evicted is { Pattern: true } old ? old.Image : null;
             }
 
-            Interlocked.Increment(ref _framesSent);
+            var sent = Interlocked.Increment(ref _framesSent);
+            // 只采样正常发帧日志，保留首帧、故障和重传记录。
+            if (FrameLogInterval > 1 && sent != 1 && sent % FrameLogInterval != 0 && droppedCount == 0)
+                return FrameResult.Sent;
             _log.Info("GVSP", $"Sent frame blockId={blockId} {w}x{h} {fmt} packets={packetId + 1} dropped={droppedCount} src={frame.SourceLabel}", _cameraId,
                 new Dictionary<string, object?>
                 {

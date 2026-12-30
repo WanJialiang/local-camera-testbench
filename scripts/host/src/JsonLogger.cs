@@ -58,7 +58,7 @@ public sealed class JsonLogger : IDisposable
             Data = data
         };
 
-        var line = JsonSerializer.Serialize(entry, JsonOptions);
+        var line = _writer == null ? null : JsonSerializer.Serialize(entry, JsonOptions);
         lock (_sync)
         {
             _ring.Enqueue(entry);
