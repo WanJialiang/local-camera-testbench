@@ -104,3 +104,7 @@ dotnet publish scripts/host/src/VirtualCameraHost.csproj -c Release -r linux-mus
 批量 WRITEREG 按顺序校验。先配置 Width、Height、PixelFormat 和模式，再锁定负载并启动采集。停止后等待 Idle 再启动。Width 按 4 对齐，Height 按 2 对齐，范围均为 64 至 4096。帧率范围为 0.2 至 120 Hz。
 
 软件触发寄存器 ACK 表示命令写入响应。触发准入失败会记录原因。客户端可能复用 RequestID，短时间内重复的单条软件触发会记录诊断信息并继续按当前会话规则处理。确认实际采集结果应核对接收帧和计数器。
+
+## V1.3 重传与诊断
+
+每台相机可设置 resendFrameCount 为 1 或 2。重传按传输代次和 BlockID 查找完整帧，复用原时间戳、像素格式和分包大小。每帧独立保留模拟丢包范围。软件触发编号诊断采用同一采集会话内 500 ms 的观察窗口，重复计数不代表丢帧。

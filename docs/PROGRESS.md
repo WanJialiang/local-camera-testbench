@@ -1,3 +1,16 @@
+# V1.3 保留项优化与验证
+
+分支 feature/camera-testbench-reliability-v1.3，基线 773799a，发布源码 23520eb193bd65f389c91470806c78576f67652f。仓库 WSL 二进制 SHA-256 为 fb0d394ad9553ca866540e74d7fa47d412a7f9d45e8f549e846747c67f17ea57。证据与上一版备份位于 .agent-tmp/runs/camera-v13-20261230/。本轮范围为仓库，双宿主安装仍为 V1.2。
+
+- Release 测试 29/29，GenApi 1.1 XSD 通过。新增跨帧延迟重传逐包比对、注入丢包保留、采样计数、错误图片与 Next 拒绝测试。重复软件触发沿用兼容响应，并提供重复和拒绝两个独立计数。
+- WSL 实测暂停双相机后 stop -Force 通过 TERM 和 CONT 完成正常关闭，别名及 MTU 与启动前一致。单相机意外 KILL 后 status 和 stop 均提示待核验，测试期间核实并恢复原 MTU。32 个未完成上传下停止通过。
+- MVS、HALCON（海康 CTI）、VisionPro 单台 640×480 Mono8 与 RGB8Packed 均通过。另测 MVS 10 帧及 1000 帧软件触发、60 次 Line0、故障重连，HALCON 软件触发和 VisionPro Line0。
+- 双进程 MVS 实测 resendFrameCount=2、frameLogInterval=10。640×480 10 FPS 运行 30 分钟，Mono8 收到 18096 帧，RGB8 收到 18018 帧。两路帧序缺口、SDK 丢弃均为 0，重传分别为 29/29 和 177/177。末次采样 RSS 98312 KiB，CPU 约单核 14.7%。事件日志 1022480 字节，普通发帧日志 3612 条。V1.2 同时长历史日志 10047384 字节。
+- 4096×4096 1 FPS 运行 65 秒，两路各 66 帧，零缺口、零丢弃，重传 10/10 和 44/44。末次采样 RSS 279212 KiB。两帧模式保留更多历史图像，默认仍保留一帧。
+- ImageSharp 2.1.13 仍有 3 条高危和 2 条中危 NuGet 告警。隔离审计 3.2.1 未报告告警，升级需确认 Six Labors Split License 使用条件。新增头部、文件长度和像素限制不消除依赖告警。
+
+---
+
 # V1.2 实施及验收记录
 
 2026-12-30，分支 feature/camera-testbench-reliability-v1.2。最终 Linux 自包含候选源码提交 `c9e38e6ab7c71a5584dd1cc68868878675905d8a`，发布 SHA-256 为 `26EA01730FE5C91EB321AD22AFF22374E1DFB02B1D71D894E9CFC61FC017DFF8`。构建版本仍沿用项目默认 1.0.0 加提交摘要。验收证据位于 `.agent-tmp/runs/camera-v12-20261229/`，最终取流日志在 final 目录。

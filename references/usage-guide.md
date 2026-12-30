@@ -249,3 +249,9 @@ start 存储实例身份和哈希，status 区分无响应和已停止。正常 
 - vcam-alpine 内的宿主独占运行。多相机使用双工位模板或 camera add。普通退出后检查 events.jsonl 的 ALIAS 事件，adding、created、released 分别对应准备创建、创建成功和释放成功。pending、超时或记录不全时，结合 state.json、boot ID、进程代次和 eth0 实际地址核对归属。强杀后还需核对 MTU。
 - 批量 trigger 的 fired 是成功发送次数。completed 表示全部请求均已成功发帧。reason 可为 completed、inactive、wrong_source、queue_full、exhausted、stopping、host_stopping、acquisition_stopped 或 frame_failed。停止后需重新启动采集。
 - JSON 请求体最大 1 MiB，过大返回 413，处理名额已满返回 503。单张图片最多 67,108,864 像素，每台相机的转换结果缓存最多 128 MiB。
+
+## V1.3 可选设置
+
+自定义 JSON 的每个 cameras 元素可设置 `"resendFrameCount": 2` 和 `"frameLogInterval": 10`，分别保留最近两个完整帧及每 10 个成功帧记录一次。默认均为 1。两帧模式额外保留最多一张图，4K RGB8 时约 48 MiB。单文件最大 512 MiB。
+
+状态字段 repeatedSoftwareRequests 和 rejectedSoftwareRequests 分别统计短时间编号重复及准入失败。收到重复请求仍按当前采集规则判断。stop 返回 forced 表示是否发送 KILL。aliasCleanupPending 为 true 时，按 resourceLog 查阅 MTU、ALIAS 和 CLEANUP 事件，核对原接口及运行标识。旧版日志缺少 CLEANUP 时同样保留提示。

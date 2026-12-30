@@ -25,3 +25,5 @@ description: 用本机 WSL2 Alpine 端点运行标准 GigE Vision (GVCP + GVSP +
 - WSL2 兼容性：RGB8Packed SingleFrame 在未显式设置 GevSCPD 时默认使用 100000 ticks（100 μs），连续采集保持 15000 ticks。上位机可以通过标准节点覆盖该值。
 
 - V1.2 同一 vcam-alpine 使用一个宿主，多台相机通过配置或 camera add 管理。检查批量触发的 fired、requested、completed、reason。强停后用 state.json 和 events.jsonl 的 ALIAS 事件核验所属地址及接口状态。
+
+- V1.3 配置可选 resendFrameCount（1 或 2）和 frameLogInterval（正整数），默认均为 1。stop -Force 会尝试让已核实的暂停宿主自行退出。检查 aliasCleanupPending 与 resourceLog，未确认归属的资源仅核验。
