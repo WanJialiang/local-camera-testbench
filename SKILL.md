@@ -23,3 +23,5 @@ description: 用本机 WSL2 Alpine 端点运行标准 GigE Vision (GVCP + GVSP +
 - V1.1 采集会话严格区分自由运行、Software 与 Line0；停止后必须重新启动采集。虚拟相机管理接口提供实例标识和状态。仅在已核实实例身份且正常停止失败时使用 stop -Force。
 
 - WSL2 兼容性：RGB8Packed SingleFrame 在未显式设置 GevSCPD 时默认使用 100000 ticks（100 μs），连续采集保持 15000 ticks。上位机可以通过标准节点覆盖该值。
+
+- V1.2 同一 vcam-alpine 使用一个宿主，多台相机通过配置或 camera add 管理。检查批量触发的 fired、requested、completed、reason。强停后用 state.json 和 events.jsonl 的 ALIAS 事件核验所属地址及接口状态。

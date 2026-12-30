@@ -1,4 +1,4 @@
-# V1.1 架构
+# V1.2 架构
 
 ## 模块与数据流
 
@@ -31,3 +31,12 @@ Manager 字典锁仅维护集合和快照，释放后调用实例。实例控制
 CLI 按实际二进制 SHA-256 使用 WSL 内容寻址路径，校验文件内容和执行权限后启动。记录 runId、管理端口、Windows WSL PID、Linux PID、启动代次及 boot ID。相同管理端口的 start/stop 互斥。Force 检查 Linux 可执行文件、启动代次和 runId 后发信号；硬杀后可能残留别名，需按实例归属核实。
 
 测试项目位于 scripts/host/tests/，按 Phase1 至 Phase5、Integration、Performance 分类，使用真实本地 UDP 并引用正式宿主。
+
+## V1.2 实现细节
+
+- GVCP 在实例控制锁内顺序预检批量写入。单条软件触发记录最近一次会话、请求编号和单调时间，同会话 500 ms 内编号重复只记录日志，控制权释放即清空。
+- 启动时将同一额度分别交给触发准入和单消费者。停止和自然结束通过异步完成通知唤醒 HTTP 批次。通知续体在锁外调度，调用方不持有会话 CTS。
+- HTTP 监听循环独占请求清单，普通请求上限 32，并为状态和停止保留名额，总上限 36。关闭监听后等待清单完成，5 秒后记录仍在退出的请求并继续等待，再释放 Manager 和日志。
+- Linux 宿主在创建 Manager 前独占 /run/local-camera-testbench.lock。仅在 vcam-alpine 的 eth0 调整低于 1500 的 MTU，正常退出时仅当值仍为 1500 才尝试恢复。ALIAS 事件与同目录 state.json 共同提供归属核验信息。
+- 缓存采用条目数及像素数组实际长度双重限制。解码前在同一文件句柄核对输入像素数。缓存上限不含解码、发送、动态图和上一帧重传缓冲。
+- scripts/host/tests/Test-SdkCapture.ps1 是可选 Windows PowerShell 5.1 实测入口，依赖本机安装的厂商 SDK，使用独立进程按运行标识核验默认单相机。

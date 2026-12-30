@@ -98,3 +98,9 @@ dotnet publish scripts/host/src/VirtualCameraHost.csproj -c Release -r linux-mus
 ## V1.1 协议行为
 
 采集支持 SingleFrame、MultiFrame（AcquisitionFrameCount）与 Continuous。控制权支持独占与普通控制，心跳超时释放采集及流目标。GevSCPD 连续采集默认 15000 ticks（1 GHz 时间戳频率），RGB8 单帧默认 100000 ticks（本机 VisionPro 兼容测试结果），SDK 显式写入优先，实际 SDK XML 读取需要支持最多 536 字节数据。
+
+## V1.2 批量写入与软触发
+
+批量 WRITEREG 按顺序校验。先配置 Width、Height、PixelFormat 和模式，再锁定负载并启动采集。停止后等待 Idle 再启动。Width 按 4 对齐，Height 按 2 对齐，范围均为 64 至 4096。帧率范围为 0.2 至 120 Hz。
+
+软件触发寄存器 ACK 表示命令写入响应。触发准入失败会记录原因。客户端可能复用 RequestID，短时间内重复的单条软件触发会记录诊断信息并继续按当前会话规则处理。确认实际采集结果应核对接收帧和计数器。

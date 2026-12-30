@@ -243,3 +243,9 @@ $dual = Join-Path (Split-Path -Parent (Split-Path -Parent $cam)) 'assets\cam-dua
 ## V1.1 实例管理
 
 start 存储实例身份和哈希，status 区分无响应和已停止。正常 stop 优先；仅在可核实实例身份时使用 stop -Force。强制终止可能需要核对该测试实例的别名。
+
+## V1.2 运行限制与诊断
+
+- vcam-alpine 内的宿主独占运行。多相机使用双工位模板或 camera add。普通退出后检查 events.jsonl 的 ALIAS 事件，adding、created、released 分别对应准备创建、创建成功和释放成功。pending、超时或记录不全时，结合 state.json、boot ID、进程代次和 eth0 实际地址核对归属。强杀后还需核对 MTU。
+- 批量 trigger 的 fired 是成功发送次数。completed 表示全部请求均已成功发帧。reason 可为 completed、inactive、wrong_source、queue_full、exhausted、stopping、host_stopping、acquisition_stopped 或 frame_failed。停止后需重新启动采集。
+- JSON 请求体最大 1 MiB，过大返回 413，处理名额已满返回 503。单张图片最多 67,108,864 像素，每台相机的转换结果缓存最多 128 MiB。

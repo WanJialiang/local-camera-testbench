@@ -10,3 +10,7 @@
 - WSL2 发布使用 README 中的 linux-musl-x64、self-contained、PublishSingleFile 参数。发布前核对源码提交与 SHA-256，验证候选后再备份并同步安装副本。
 - 受管临时任务位于 .agent-tmp/runs/，保留失败证据，按照宿主工作区清理规则管理。
 - 需求、架构和验证记录分别见 docs/PRD.md、docs/ARCHITECTURE.md、docs/PROGRESS.md。
+
+- V1.2 可选单相机 SDK 回归命令为 `powershell.exe -NoProfile -STA -File scripts/host/tests/Test-SdkCapture.ps1 -Sdk MVS -RunId <本次CLI启动返回的runId>`，可选 HALCON 或 VisionPro。仅用于已核实的本机默认虚拟相机。
+- 依赖检查使用 `dotnet list scripts/host/src/VirtualCameraHost.csproj package --vulnerable --include-transitive`。同一 WSL 发行版内的宿主集成测试依次运行。
+- 满载停机回归使用 `powershell.exe -NoProfile -File scripts/host/tests/Test-AdminShutdown.ps1`。该入口在专用发行版启动临时实例，完成后停止。
