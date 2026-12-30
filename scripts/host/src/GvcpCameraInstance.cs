@@ -448,6 +448,12 @@ public sealed class GvcpCameraInstance : IDisposable
         }
         // 预检整批命令及控制权，防止非法请求造成部分写入。
         var hasControl = IsController(remote);
+        var state = _streamer.AcquisitionState;
+        var active = state is "Armed" or "FreeRunning" or "Stopping";
+        var stopping = state == "Stopping";
+        var locked = _regs.GetValueOrDefault(0x0001003Cu) != 0;
+        // 只在批量写时保留前序值，避免用旧寄存器误判同值重写。
+        Dictionary<uint, uint>? projected = count > 1 ? new() : null;
         for (int i = 0; i < count; i++)
         {
             var address = BinaryPrimitives.ReadUInt32BigEndian(payload.Slice(i * 8, 4));
@@ -460,6 +466,11 @@ public sealed class GvcpCameraInstance : IDisposable
                     return;
                 }
                 hasControl = value != 0;
+                if (!hasControl)
+                {
+                    locked = false;
+                    stopping |= active;
+                }
                 continue;
             }
             if (!hasControl)
@@ -467,7 +478,7 @@ public sealed class GvcpCameraInstance : IDisposable
                 SendAck(remote, AckWriteReg, reqId, [], 0x8006);
                 return;
             }
-            if (address == 0x0001001C && value == 1 && _streamer.AcquisitionState == "Stopping")
+            if (address == 0x0001001C && value == 1 && stopping)
             {
                 SendAck(remote, AckWriteReg, reqId, [], 0x8007);
                 return;
@@ -477,22 +488,29 @@ public sealed class GvcpCameraInstance : IDisposable
                 SendAck(remote, AckWriteReg, reqId, [], 0x8003);
                 return;
             }
-            if (address % 4 != 0 || address == 0x00010010 && value is not (ProtocolConstants.PixelFormatMono8 or ProtocolConstants.PixelFormatRgb8Packed) ||
+            if (address == 0x00010000 && (value < ProtocolConstants.MinWidth || value > ProtocolConstants.MaxWidth || value % 4 != 0) ||
+                address == 0x00010004 && (value < ProtocolConstants.MinHeight || value > ProtocolConstants.MaxHeight || value % 2 != 0) ||
+                address == 0x00010038 && value is < 20 or > 12000 ||
+                address % 4 != 0 || address == 0x00010010 && value is not (ProtocolConstants.PixelFormatMono8 or ProtocolConstants.PixelFormatRgb8Packed) ||
                 address == 0x00010018 && value > 2 || address is 0x00010024 or 0x00010028 && value > 1 ||
                 address == 0x00010070 && value is < 1 or > 65535 || address == 0x0D08 && value > 1000000)
             {
                 SendAck(remote, AckWriteReg, reqId, [], 0x8002);
                 return;
             }
-            if (!CanChangePayload() &&
-                (address is 0x00010000 or 0x00010004 or 0x00010010 ||
-                 _streamer.IsAcquiring && address is 0x00010018 or 0x00010024 or 0x00010028 or 0x00010070 or 0x0D00 or 0x0D18) &&
-                value != ReadRegister(address) &&
-                !(address == 0x0D00 && value == 0 && _streamer.AcquisitionState == "Stopping"))
+            bool payloadChange = address is 0x00010000 or 0x00010004 or 0x00010010;
+            bool sessionChange = address is 0x00010018 or 0x00010024 or 0x00010028 or 0x00010070 or 0x0D00 or 0x0D18;
+            if (((locked || active) && payloadChange || active && sessionChange) &&
+                value != (projected?.GetValueOrDefault(address, ReadRegister(address)) ?? ReadRegister(address)) &&
+                !(address == 0x0D00 && value == 0 && stopping))
             {
                 SendAck(remote, AckWriteReg, reqId, [], 0x8006);
                 return;
             }
+            if (projected != null) projected[address] = value;
+            if (address == 0x0001003C) locked = value != 0;
+            if (address == 0x0001001C && value == 1) active = true;
+            if (address == 0x00010020 && value == 1 && active) stopping = true;
         }
         for (int i = 0; i < count; i++)
         {
@@ -683,7 +701,9 @@ public sealed class GvcpCameraInstance : IDisposable
                 break;
 
             case 0x0001002C:
-                if (val == 1) _streamer.FireSoftwareTrigger();
+                // SDK 写命令的 ACK 与实际触发准入分开，不能阻塞等待图像完成。
+                if (val == 1 && _streamer.TryTrigger(0, _streamer.SessionId, out _) is string rejected)
+                    _log.Warn("GVCP", $"Software trigger rejected: {rejected}", Id);
                 break;
 
             case 0x00010038:

@@ -19,6 +19,28 @@ public class ProtocolTests
         return BinaryPrimitives.ReadUInt16BigEndian(ack.Buffer);
     }
 
+    [TestMethod, TestCategory("Integration")]
+    public async Task BatchWritesRespectProjectedStateAndRepeatedRequestIds()
+    {
+        using var logger = new JsonLogger(null);
+        using var reservation = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        int port = ((IPEndPoint)reservation.Client.LocalEndPoint!).Port;
+        reservation.Dispose();
+        using var cam = new GvcpCameraInstance(new CameraConfig(), IPAddress.Loopback,
+            IPAddress.Parse("255.0.0.0"), [2, 0, 0, 0, 0, 1], false, port, logger);
+        using var client = new UdpClient();
+        client.Connect(IPAddress.Loopback, port);
+        Assert.AreEqual((ushort)0, await Command(client, 0x82, 0xA00, 2));
+        Assert.AreEqual((ushort)0x8006, await Command(client, 0x82, 0x1001C, 1, 0x10000, 800));
+        Assert.AreEqual((ushort)0x8006, await Command(client, 0x82, 0x1003C, 1, 0x10000, 800));
+        Assert.AreEqual((ushort)0x8002, await Command(client, 0x82, 0x10000, uint.MaxValue));
+        Assert.AreEqual((ushort)0x8002, await Command(client, 0x82, 0x10038, 0));
+        Assert.AreEqual(640, cam.GetStatus().Width);
+        Assert.AreEqual((ushort)0, await Command(client, 0x82, 0x10000, 800, 0x1001C, 1));
+        Assert.AreEqual((ushort)0x8007, await Command(client, 0x82, 0x10020, 1, 0x1001C, 1));
+        Assert.AreEqual(800, cam.GetStatus().Width);
+    }
+
     [TestMethod, TestCategory("Phase3"), TestCategory("Integration")]
     public async Task ControlOwnershipAndHeartbeatRelease()
     {

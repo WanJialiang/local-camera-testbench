@@ -129,7 +129,7 @@ public sealed class GvspStreamer : IDisposable
             };
             var session = new AcquisitionSession(++_sessionId, TriggerMode == 0, TriggerSource, budget);
             _session = session;
-            session.Worker = Task.Run(() => RunSessionAsync(session));
+            session.Worker = Task.Run(() => RunSessionAsync(session, budget));
         }
     }
 
@@ -139,6 +139,8 @@ public sealed class GvspStreamer : IDisposable
         {
             if (abort) Interlocked.Increment(ref _streamEpoch);
             if (_session is not { } session) { _faulted = false; return; }
+            // 重复普通停止不能延长首个截止时间，断连仍可升级为立即中止。
+            if (session.Stopping && !abort) return;
             session.Stopping = true;
             session.Triggers.Writer.TryComplete();
             // 令牌仅供本发送任务等待使用，没有外部回调；不在控制路径等待任务。
@@ -148,24 +150,25 @@ public sealed class GvspStreamer : IDisposable
         }
     }
 
-    public bool FireSoftwareTrigger() => TryTrigger(0, SessionId, out _);
+    public bool FireSoftwareTrigger() => TryTrigger(0, SessionId, out _) == null;
 
     public Task<bool> FireHardwareTriggerAsync(long sessionId)
-        => TryTrigger(1, sessionId, out var result) ? result : Task.FromResult(false);
+        => TryTrigger(1, sessionId, out var result) == null ? result : Task.FromResult(false);
 
-    private bool TryTrigger(uint source, long sessionId, out Task<bool> result)
+    internal string? TryTrigger(uint source, long sessionId, out Task<bool> result)
     {
         lock (_sync)
         {
             result = Task.FromResult(false);
-            if (_session is not { Stopping: false, FreeRunning: false } session ||
-                session.Id != sessionId || session.TriggerSource != source || session.TriggerBudget == 0 || _faults.IsDisconnected())
-                return false;
+            if (_session is not { } session || session.Id != sessionId) return "inactive";
+            if (session.Stopping || _faults.IsDisconnected()) return "stopping";
+            if (session.FreeRunning || session.TriggerSource != source) return "wrong_source";
+            if (session.TriggerBudget == 0) return "exhausted";
             var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
-            if (!session.Triggers.Writer.TryWrite(completion)) return false;
+            if (!session.Triggers.Writer.TryWrite(completion)) return "queue_full";
             if (session.TriggerBudget != long.MaxValue) session.TriggerBudget--;
             result = completion.Task;
-            return true;
+            return null;
         }
     }
 
@@ -283,15 +286,9 @@ public sealed class GvspStreamer : IDisposable
         return resent;
     }
 
-    private async Task RunSessionAsync(AcquisitionSession session)
+    private async Task RunSessionAsync(AcquisitionSession session, long remaining)
     {
         var ct = session.Stop.Token;
-        var remaining = AcquisitionMode switch
-        {
-            ProtocolConstants.AcqModeSingleFrame => 1L,
-            ProtocolConstants.AcqModeMultiFrame => AcquisitionFrameCount,
-            _ => long.MaxValue
-        };
         try
         {
             // 等待启动命令 ACK，兼容现有 SDK 首帧接收。
@@ -312,7 +309,7 @@ public sealed class GvspStreamer : IDisposable
             {
                 await foreach (var request in session.Triggers.Reader.ReadAllAsync(ct))
                 {
-                    try { request.TrySetResult(SendOneFrame(session.TriggerSource == 0 ? "soft-trigger" : "cli-hw-trigger", session)); }
+                    try { request.TrySetResult(SendOneFrame(session.TriggerSource == 0 ? "soft-trigger" : "cli-hw-trigger", session) == FrameResult.Sent); }
                     catch { request.TrySetResult(false); throw; }
                     if (--remaining == 0) break;
                 }
@@ -340,31 +337,33 @@ public sealed class GvspStreamer : IDisposable
         }
     }
 
-    private bool SendOneFrame(string reason, AcquisitionSession session)
+    private enum FrameResult { Sent, Timeout, Cancelled, SourceError, TransportError }
+
+    private FrameResult SendOneFrame(string reason, AcquisitionSession session)
     {
         var ct = session.Stop.Token;
         var abort = session.Abort.Token;
         long epoch;
-        if (ct.IsCancellationRequested) return false;
+        if (ct.IsCancellationRequested) return FrameResult.Cancelled;
 
         if (_faults.IsDisconnected())
         {
             _log.Warn("FAULT", $"Frame suppressed (disconnected, reason={reason})", _cameraId);
-            return false;
+            return FrameResult.Cancelled;
         }
 
         if (_faults.ConsumeTimeout())
         {
             Interlocked.Increment(ref _framesAcquired);
             _log.Warn("FAULT", $"Injected timeout fault: dropped entire frame (reason={reason})", _cameraId);
-            return false;
+            return FrameResult.Timeout;
         }
 
         var injectedDelay = _faults.ConsumeDelayMs();
         if (injectedDelay > 0)
         {
             _log.Warn("FAULT", $"Injected delay fault: sleeping {injectedDelay}ms (reason={reason})", _cameraId);
-            if (ct.WaitHandle.WaitOne(injectedDelay)) return false;
+            if (ct.WaitHandle.WaitOne(injectedDelay)) return FrameResult.Cancelled;
         }
 
         IPEndPoint? dest;
@@ -377,11 +376,11 @@ public sealed class GvspStreamer : IDisposable
 
         lock (_sync)
         {
-            if (ct.IsCancellationRequested || !ReferenceEquals(_session, session)) return false;
+            if (ct.IsCancellationRequested || !ReferenceEquals(_session, session)) return FrameResult.Cancelled;
             if (DestIp is null || DestPort <= 0)
             {
                 _log.Warn("GVSP", "Cannot send frame: destination not configured", _cameraId);
-                return false;
+                return FrameResult.TransportError;
             }
             dest = new IPEndPoint(DestIp, DestPort);
             epoch = Interlocked.Read(ref _streamEpoch);
@@ -403,7 +402,7 @@ public sealed class GvspStreamer : IDisposable
         catch (Exception ex)
         {
             _log.Error("SOURCE", $"Failed to load frame: {ex.Message}", _cameraId);
-            return false;
+            return FrameResult.SourceError;
         }
 
         Interlocked.Increment(ref _framesAcquired);
@@ -423,7 +422,7 @@ public sealed class GvspStreamer : IDisposable
 
             lock (_txSync)
             {
-                if (ct.IsCancellationRequested || epoch != Interlocked.Read(ref _streamEpoch)) return false;
+                if (ct.IsCancellationRequested || epoch != Interlocked.Read(ref _streamEpoch)) return FrameResult.Cancelled;
                 EnsureSendBuffer(Math.Max(44, 8 + maxChunk));
                 HashSet<uint>? droppedPackets = dropCount > 0 ? new() : null;
 
@@ -435,7 +434,7 @@ public sealed class GvspStreamer : IDisposable
                 var offset = 0;
                 while (offset < totalBytes)
                 {
-                    if (abort.IsCancellationRequested) return false;
+                    if (abort.IsCancellationRequested) return FrameResult.Cancelled;
                     var pStart = Stopwatch.GetTimestamp();
                     var chunk = Math.Min(maxChunk, totalBytes - offset);
                     WritePayloadHeader(_sendBuf, blockId, packetId);
@@ -456,11 +455,11 @@ public sealed class GvspStreamer : IDisposable
                     packetId++;
                     while (Stopwatch.GetTimestamp() - pStart < paceTicks)
                     {
-                        if (abort.IsCancellationRequested) return false;
+                        if (abort.IsCancellationRequested) return FrameResult.Cancelled;
                         var remainingTicks = paceTicks - (Stopwatch.GetTimestamp() - pStart);
                         if (remainingTicks >= Stopwatch.Frequency / 1000)
                         {
-                            if (abort.WaitHandle.WaitOne(1)) return false;
+                            if (abort.WaitHandle.WaitOne(1)) return FrameResult.Cancelled;
                         }
                         else if (remainingTicks > Stopwatch.Frequency / 5000)
                             Thread.Yield();
@@ -470,7 +469,7 @@ public sealed class GvspStreamer : IDisposable
                 }
 
                 // 3. GVSP Data Trailer (16 bytes)
-                if (abort.IsCancellationRequested) return false;
+                if (abort.IsCancellationRequested) return FrameResult.Cancelled;
                 WriteTrailer(_sendBuf, blockId, packetId, h);
                 _udp.Send(_sendBuf, 16, dest);
 
@@ -502,12 +501,12 @@ public sealed class GvspStreamer : IDisposable
                     ["origSize"] = $"{frame.OriginalWidth}x{frame.OriginalHeight}",
                     ["resized"] = frame.WasResized
                 });
-            return true;
+            return FrameResult.Sent;
         }
         catch (Exception ex)
         {
             _log.Error("GVSP", $"Send frame failed: {ex.Message}", _cameraId);
-            return false;
+            return FrameResult.TransportError;
         }
     }
 
