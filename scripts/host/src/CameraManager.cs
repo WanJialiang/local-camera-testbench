@@ -29,6 +29,7 @@ public sealed class CameraManager : IDisposable
     public int PrefixLength { get; }
     public byte[] BaseMac { get; }
 
+    private bool _networkOutcomeUnknown;
     private readonly int? _previousMtu;
     private readonly string? _runId;
 
@@ -50,6 +51,11 @@ public sealed class CameraManager : IDisposable
             var mtu = int.Parse(File.ReadAllText("/sys/class/net/eth0/mtu"));
             if (mtu < 1500)
             {
+                _log.Info("MTU", "Preparing interface change", data: new()
+                {
+                    ["runId"] = runId, ["interface"] = InterfaceName,
+                    ["original"] = mtu, ["requested"] = 1500
+                });
                 if (!TryRunIp("link set eth0 mtu 1500")) throw new InvalidOperationException("Cannot configure eth0 MTU.");
                 _previousMtu = mtu;
             }
@@ -340,6 +346,7 @@ public sealed class CameraManager : IDisposable
             if (p is null) return false;
             if (!p.WaitForExit(3000))
             {
+                _networkOutcomeUnknown = true;
                 _log.Warn("NET", $"ip {args} timed out, verify interface state");
                 if (!p.HasExited) p.Kill();
                 p.WaitForExit();
@@ -354,6 +361,7 @@ public sealed class CameraManager : IDisposable
         }
         catch (Exception ex)
         {
+            _networkOutcomeUnknown = true;
             _log.Warn("NET", $"`ip {args}` failed: {ex.Message}");
             return false;
         }
@@ -411,10 +419,20 @@ public sealed class CameraManager : IDisposable
                     try { ReleaseAlias(ip); }
                     catch (Exception ex) { _log.Error("NET", $"Alias {ip} pending: {ex.Message}"); }
                 }
-                if (_previousMtu.HasValue && File.ReadAllText("/sys/class/net/eth0/mtu").Trim() == "1500")
+                bool mtuPending = false;
+                if (_previousMtu.HasValue)
                 {
-                    TryRunIp($"link set eth0 mtu {_previousMtu}");
+                    var current = File.ReadAllText("/sys/class/net/eth0/mtu").Trim();
+                    mtuPending = current != _previousMtu.ToString() &&
+                        (current != "1500" || !TryRunIp($"link set eth0 mtu {_previousMtu}"));
                 }
+                // 退出前写入核对结果；缺少此记录时 CLI 将归属视为待核验。
+                _log.Info("CLEANUP", "Network cleanup result", data: new()
+                {
+                    ["runId"] = _runId, ["pendingAliases"] = _addedAliases.ToArray(),
+                    ["mtuPending"] = mtuPending, ["originalMtu"] = _previousMtu,
+                    ["logFailures"] = _log.WriteFailures, ["unknown"] = _networkOutcomeUnknown
+                });
             }
             _cts.Dispose();
         }

@@ -185,7 +185,12 @@ function Send-OwnedSignal {
         'ticks=$(cut -d " " -f 22 "/proc/$p/stat")'
         'boot=$(cat /proc/sys/kernel/random/boot_id)'
         '[ "$ticks:$boot" = "$expected" ]'
+        'state=$(cut -d " " -f 3 "/proc/$p/stat")'
         'kill "-$signal" "$p"'
+        # SIGSTOP 暂停的宿主只有恢复运行后才能处理待决的 TERM 并释放别名。
+        'if [ "$signal" = TERM ] && [ "$state" = T ]; then'
+        '  [ "$(cut -d " " -f 22 "/proc/$p/stat")" = "$ticks" ] && kill -CONT "$p"'
+        'fi'
         'exit 0'
         ''
     ) -join "`n"
@@ -201,6 +206,33 @@ function Test-OwnedInstance {
     if ($identity -eq 'absent') { return 'Stopped' }
     if ($identity -eq $State.linuxIdentity) { return 'Running' }
     return 'Unknown'
+}
+
+function Complete-InstanceStop {
+    param([object]$State, [object]$Reply, [bool]$Forced)
+    # 仅信任本次 runId 对应的收尾记录。历史版本和日志不完整时保留核验提示。
+    $log = Join-Path $RunRoot "$($State.runId)/events.jsonl"
+    $pending = $true
+    if (Test-Path -LiteralPath $log -PathType Leaf) {
+        try {
+            $line = Get-Content -LiteralPath $log -Encoding UTF8 -Tail 1 -ErrorAction Stop
+            $entry = $line | ConvertFrom-Json -ErrorAction Stop
+            if ($entry.category -eq 'CLEANUP' -and $entry.data.runId -eq $State.runId -and
+                $null -ne $entry.data.pendingAliases -and $entry.data.mtuPending -eq $false -and
+                $entry.data.unknown -eq $false -and $entry.data.logFailures -eq 0 -and $entry.data.pendingAliases.Count -eq 0) {
+                $pending = $false
+            }
+        } catch {
+            [Console]::Error.WriteLine("Cannot verify cleanup record in $log")
+        }
+    }
+    $State | Add-Member -NotePropertyName aliasCleanupPending -NotePropertyValue $pending -Force
+    $State.status = 'Stopped'
+    Save-InstanceState $State
+    $Reply | Add-Member -NotePropertyName aliasCleanupPending -NotePropertyValue $pending -Force
+    $Reply | Add-Member -NotePropertyName resourceLog -NotePropertyValue $log -Force
+    $Reply | Add-Member -NotePropertyName forced -NotePropertyValue $Forced -Force
+    Write-JsonOut $Reply
 }
 
 function Write-JsonOut {
@@ -458,7 +490,12 @@ if ($Action -eq 'status') {
         $state = Get-InstanceState
         $identity = Test-OwnedInstance $state
         $statusName = if ($identity -eq 'Running') { 'Unresponsive' } else { $identity }
-        Write-JsonOut ([ordered]@{ ok=$false; status=$statusName; adminPort=$AdminPort })
+        $pending = $state.aliasCleanupPending
+        if ($state -and $identity -eq 'Stopped' -and $state.status -ne 'Stopped') {
+            # 进程意外消失，等待 stop 核对本次运行的收尾记录。
+            $pending = $true
+        }
+        Write-JsonOut ([ordered]@{ ok=$false; status=$statusName; adminPort=$AdminPort; aliasCleanupPending=$pending; resourceLog=$state.resourceLog })
     }
     exit 0
 }
@@ -571,13 +608,17 @@ if ($Action -eq 'stop') {
     if (Test-HostAlive) {
         $live = Invoke-AdminApi -Method GET -Route '/status'
         if ($state -and $state.status -ne 'Stopped' -and $live.runId -ne $state.runId) { throw "Running host identity differs from the startup record." }
-        $reply = Invoke-AdminApi -Method POST -Route '/stop'
+        try { $reply = Invoke-AdminApi -Method POST -Route '/stop' }
+        catch {
+            if (-not $Force) { throw }
+            [Console]::Error.WriteLine("Stop request failed. Verifying process identity.")
+        }
     }
     $deadline = (Get-Date).AddSeconds(6)
     while ((Get-Date) -lt $deadline) {
         if ($state -and (Test-OwnedInstance $state) -eq 'Stopped') {
-            $state.status = 'Stopped'; Save-InstanceState $state
-            if ($reply) { Write-JsonOut $reply } else { Write-JsonOut @{ok=$true;alreadyStopped=$true;adminPort=$AdminPort} }
+            if (-not $reply) { $reply = [pscustomobject]@{ok=$true;alreadyStopped=$true;adminPort=$AdminPort} }
+            Complete-InstanceStop $state $reply $false
             exit 0
         }
         if (-not $state -and $reply -and -not (Test-HostAlive)) { Write-JsonOut $reply; exit 0 }
@@ -591,7 +632,10 @@ if ($Action -eq 'stop') {
     if ((Test-OwnedInstance $state) -ne 'Running') { throw 'Cannot verify target instance for force stop.' }
     # SIGTERM 允许宿主正常收尾；仅在身份再次通过核对后进行定向强制终止。
     Send-OwnedSignal $state TERM
-    Start-Sleep -Seconds 2
+    $deadline = (Get-Date).AddSeconds(6)
+    while ((Get-Date) -lt $deadline -and (Test-OwnedInstance $state) -eq 'Running') {
+        Start-Sleep -Milliseconds 150
+    }
     $forced = $false
     if ((Test-OwnedInstance $state) -eq 'Running') {
         Send-OwnedSignal $state KILL
@@ -600,9 +644,7 @@ if ($Action -eq 'stop') {
     $deadline = (Get-Date).AddSeconds(4)
     while ((Get-Date) -lt $deadline -and (Test-OwnedInstance $state) -ne 'Stopped') { Start-Sleep -Milliseconds 100 }
     if ((Test-OwnedInstance $state) -ne 'Stopped') { throw 'Target exit not confirmed.' }
-    $state | Add-Member -NotePropertyName 'aliasCleanupPending' -NotePropertyValue $forced -Force
-    $state.status = 'Stopped'; Save-InstanceState $state
-    Write-JsonOut @{ok=$true; forced=$forced; adminPort=$AdminPort; aliasCleanupPending=$forced; resourceLog=(Join-Path $RunRoot "$($state.runId)/events.jsonl")}
+    Complete-InstanceStop $state ([pscustomobject]@{ok=$true;adminPort=$AdminPort}) $forced
     exit 0
 }
 } finally {
