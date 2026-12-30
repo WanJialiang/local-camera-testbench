@@ -1,41 +1,65 @@
-# V1.1 progress
+# V1.1 实施及验收记录
 
-## P01 — foundation
+## 交付版本
 
-- Release build and XML schema passed.
-- Nine offline regression tests passed.
-- WSL candidate: 100 sequential and 100 concurrently scheduled camera add/remove cycles passed. Duplicate/invalid MAC and invalid image creation rejected.
-- Default and dual camera templates started. eth0 address list returned to baseline after shutdown.
-- MVS, HALCON and VisionPro each acquired 640x480 Mono8 from the local candidate. VisionPro disconnect succeeded after retry.
-- Pre-existing alias preserved; MVS RGB8Packed 640x480 payload 921600 verified. Load/start race verified. SDK protocol and trigger checks continue in P02/P03.
-- Existing ImageSharp 2.1.8 vulnerability warnings remain.
+- 源码构建提交 `a8e7c992364eb47455970bb250e27095d6aac6f9`。
+- Linux 自包含发布文件 `scripts/host/VirtualCameraHost`，宿主版本 `1.0.0+a8e7c992364eb47455970bb250e27095d6aac6f9`。
+- SHA-256 `FFAB0768427B41BB702212C068A443D53954B32865A5BDA83BC5F8A8E92D5BB7`，摘要见 scripts/host/VirtualCameraHost.sha256。
+- 工程分支 feature/camera-testbench-reliability-v1.1。源码实施与主要验证完成；双宿主已安装文件一致性通过，安装后直接调用烟测被运行环境自动审批策略拒绝，整体验收保留该缺口。
 
-## P02 — acquisition
-- Four acquisition regression tests passed: 100 start/stop, old session isolation, delay cancellation, 60 UDP frames with exact payload, bounded queue, 1000 software sends and independent streams.
-- Candidate WSL smoke: all three SDKs acquired Mono8 and closed successfully.
-- Remaining extended SDK trigger, large-frame stop and resend timing verification.
-- P03: CCP ownership, heartbeat, finite-frame, packet-delay and XML candidate. Initial SDK open regression traced to 536-byte XML read requests; restored native 536-byte data compatibility and all three SDK smoke checks passed. Final address checks, three protocol tests, XML schema and subsequent three SDK smoke checks passed. Remaining extended timing and SDK trigger/monitor regression. ## P04 – CLI and deployment
-- Release build, PS5.1 syntax, startup with spaces/Chinese/apostrophe, status, list, normal and repeated stop passed.
-- Explicit XSD passed; absent XSD returned exit code 2.
-- Dedicated paused test host reported Unresponsive and verified force stop terminated it; eth0 retained baseline primary address.
-- Content-addressed deployment avoids replacing running binary. PID reuse and concurrent startup further regression pending.
-- ## P05 – performance candidate
-- Pattern double buffer and bounded log error reporting implemented.
-- 30-frame direct Pattern generation benchmark, baseline vs two-buffer bytes/frame:
-  - 640x480 Mono8: 307555 vs 20814
-  - 1920x1080 Mono8: 2073844 vs 138463
-  - 1920x1080 RGB8Packed: 6221060 vs 414959
-  - 3840x2160 RGB8Packed: 24883460 vs 1659119
-- Buffer benchmark includes two initial allocations, does not measure actual network throughput.
-- All 18 automated tests passed. Final candidate SDK smoke, deployment and endurance pending.
+## 分阶段结果
 
-## Final validation before destination compatibility correction
+| 阶段 | 实测证据 |
+| --- | --- |
+| P01 | Release 构建；100 次顺序增删、100 次并发调度增删；重复/非法 MAC、无效图像初始化失败回滚；原有别名保护；双相机模板；源配置、参数锁和 Load/Start 回归 |
+| P02 | 100 次启停、5 秒延迟取消、60 帧 UDP 收发、1000 次软件触发送出、队列满及跨会话拒绝、双相机独立发送 |
+| P03 | 同 IP 双客户端权限与心跳测试、MVS Control/Monitor、SingleFrame/MultiFrame、536 字节 XML 兼容读取、GevSCPD 实测、重传逐包对比、XML Schema |
+| P04 | PS5.1 特殊路径（空格、中文、单引号）、正常停止及重复停止、无响应测试实例 Force、伪造进程身份拒绝、有效/缺失 XSD |
+| P05 | 双缓冲逐像素与重传回归、基准性能比较、最终独立双相机 30 分钟取流、三家 SDK 基础取图与触发 |
+| 自动化测试 | 最终 23 项全部通过，0 失败、0 跳过 |
+| 安装 | Codex 与 Antigravity 各 20 个文件逐项哈希一致、脚本语法无错误；已验证仓库 CLI 实际启动和停止。已安装目录直接调用遭自动审批拒绝（blocked by policy） |
 
-- 30 minutes MVS dual-camera alternating capture: 18054 frames each; five RGB sequence gaps and none in Mono8, no SDK abort. Workset stabilized near 96 MB; CPU about 15% of one core.
-- Independent 5-minute MVS receivers: Mono8 3004 and RGB8 3007 frames, zero sequence gaps and zero thrown frames. MVS reported retransmission requests/received 2/2 and 6/6. Alternating read pattern and independent producer rates likely explain the sequence gaps, but the long test did not gather SDK net-loss counters.
-- Baseline 30s alternating MVS: 301 frames each; optimized first 30s: 302 each.
-- 21 tests passed, MVS software MultiFrame delivered ten frames, HALCON software trigger delivered one, CLI Line0 delivered all 60 at 200ms.
-- RGB SDK sequential testing confirmed VisionPro uses a separate resend socket. Further repetitions showed BlockID reset did not remove intermittent failures; continuous per-camera BlockID restored. Destination generation prevents old-target resend. 15/30 us RGB single-frame pacing intermittently failed. 100 us passed four repeated VisionPro RGB acquisitions, with MVS and HALCON also passing. Default 100 us is now limited to RGB SingleFrame if SDK has not explicitly set GevSCPD, preserving continuous 15 us.
-- Final correction preserves steady-state continuous streaming; repeat targeted tests and smoke before deployment.
+## SDK 实测
 
-RGB-specific default candidate: 100 us applied only during SingleFrame when no SDK override. All three SDK RGB checks passed; VisionPro passed four consecutive open/grab/close attempts in this candidate. Continuous modes retain 15 us; explicit GevSCPD value is preserved across mode changes.
+- VisionPro 9.0 CR2：640×480 Mono8/RGB8Packed 基础取图和关闭，最终 RGB8 连续四次开关成功；先配置 Line0 后建立 Auto FIFO，CLI 触发和 CompleteAcquire 成功。
+- MVS：640×480 Mono8/RGB8Packed，10 帧 MultiFrame 软件触发、60 次 CLI Line0（200 ms）、Control/Monitor、其他客户端独占请求被拒绝、Monitor 写入被拒绝；timeout、delay、drop-packet、disconnect/clear 后重新打开并取图。
+- HALCON 25.11：经本机海康 MvProducerGEV.cti，640×480 Mono8/RGB8Packed、软件触发、Line0 模拟触发及关闭。
+- SDK 组合不能视为三套独立的底层传输驱动。未把每一种故障在每一家 SDK 下逐一重复验证；上述记录仅覆盖实际执行的项目。
+
+## 最终长稳与性能
+
+最终 SHA 对应二进制，MVS 两个独立接收进程、Mono8 和 RGB8Packed 双相机、640×480、10 FPS。
+
+| 指标 | Mono8 | RGB8Packed |
+| --- | ---: | ---: |
+| 持续取图时间 | 1800.01 s | 1800.08 s |
+| 完整接收帧数 | 18039 | 18042 |
+| 帧序缺口 | 0 | 0 |
+| SDK 丢弃帧 | 0 | 0 |
+| 重传请求数 / 已重传 | 13 / 13 | 48 / 48 |
+
+宿主最后采样工作集约 96 MB，运行期间工作集稳定。CPU 时间约为单核 15%。正常退出后 eth0 地址恢复至测试前状态。原 30 秒双相机基准各接收 301 帧，优化后首 30 秒各接收约 302 帧。
+
+图像直接生成基准为每种规格 30 帧，包含优化后初始分配两块缓冲的开销。
+
+| 规格 | 优化前平均分配字节/帧 | 优化后平均分配字节/帧 |
+| --- | ---: | ---: |
+| 640×480 Mono8 | 307555 | 20814 |
+| 1920×1080 Mono8 | 2073844 | 138463 |
+| 1920×1080 RGB8Packed | 6221060 | 414959 |
+| 3840×2160 RGB8Packed | 24883460 | 1659119 |
+
+此前交替读取两台相机的 30 分钟测试各接收 18054 帧，RGB8 出现五次帧序缺口。补充独立接收 5 分钟后未见缺口或 SDK 丢弃；最终候选使用独立接收重新进行了完整 30 分钟测试，结果如上。
+
+## 兼容性调整及风险
+
+- 实测 MVS/VisionPro 请求读取 536 字节 XML 数据。初始 512 字节限制导致 SDK 打开失败，最终兼容 536 数据字节。
+- VisionPro 重传请求使用独立 UDP 端口，允许控制者主机或配置的流接收主机请求重传，仍然只向合法流目标发送，不扩大寄存器写入权限。
+- RGB8 SingleFrame 在 15/30 μs 实测偶发 VisionPro 重传异常，100 μs 默认重复验证成功。保留连续模式 15 μs 和用户显式 GevSCPD 写入优先，BlockID 保持连续循环。
+- 强制 SIGKILL 后宿主可能不能主动释放别名，CLI 明确报告 aliasCleanupPending；未经可靠所有权证明，不删除残留网络配置。Force 测试仅针对本次单相机无响应实例。
+- 当前 ImageSharp 2.1.8 存在构建输出的 NU1902/NU1903 已知安全警告，保持本轮原依赖范围，需另行审视升级及图像兼容性。
+- 安装前备份、逐文件哈希清单、阶段日志及 SDK 证据位于受管目录 .agent-tmp/runs/camera-v11-20261229/。直接调用安装目录脚本的自动审批阻塞尚未消除，不能把静态一致性等同于安装后实际执行。
+
+## 安装及 Git
+
+两处安装路径的 20 个文件哈希均与最终仓库内容一致，二进制 SHA-256 相同。每端 16 个文件更新、4 个已相同；原有文件经过哈希校验备份。未执行远程推送及 GitHub 发布。

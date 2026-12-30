@@ -7,12 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### V1.1 candidate
+### V1.1
 - Transactional camera resource allocation and atomic image configuration.
 - Bounded acquisition sessions, cancellation, ownership and heartbeat handling.
 - SingleFrame and MultiFrame, GevSCPD, XML versioning and resend consistency.
 - Verified instance identity, staged host deployment, explicit schema selection and targeted force stop.
-- Pattern buffer reuse and regression tests. Final SDK endurance and installation acceptance are tracked in docs/PROGRESS.md.
+- Pattern buffer reuse and regression tests. Final candidate passed 23 automated tests, three SDK basic image and trigger validation, and 30-minute independent dual-camera capture with zero discarded frames. Installed files match; direct installed-script smoke was blocked by runtime policy. See docs/PROGRESS.md for evidence and remaining constraints.
 
 
 ### Fixed

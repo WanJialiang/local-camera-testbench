@@ -70,3 +70,5 @@ $cam = Join-Path $env:USERPROFILE '.gemini\config\skills\local-camera-testbench\
 本测试台仅用于离线协议、逻辑、触发与异常恢复测试，**不能替代现场真机验收**（仍需在现场核对物理网卡巨帧、带宽、硬触发电平与曝光时序）。
 
 V1.1 supports explicit XSD validation, per-run identity, state tracking and verified stop -Force. A forced termination reports possible remaining owned aliases for manual verification.
+
+V1.1 本地交付的构建版本、SHA-256、SDK 实测及验收缺口见 [docs/PROGRESS.md](docs/PROGRESS.md)，未发布到远程 Release。
