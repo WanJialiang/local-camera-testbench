@@ -24,6 +24,8 @@ public sealed class ImageSourceProvider
     private readonly LinkedList<string> _cacheOrder = new();
     private readonly Dictionary<string, (byte[] Bytes, int OrigW, int OrigH)> _cache = new();
     private const int MaxCacheEntries = 16;
+    private const long MaxCacheBytes = 128L * 1024 * 1024;
+    private long _cacheBytes;
 
     private string _type = "pattern";
     private string? _singlePath;
@@ -233,7 +235,13 @@ public sealed class ImageSourceProvider
             }
         }
 
-        using var img = Image.Load<Rgb24>(path);
+        // 原图先解码再缩放，限制输入像素并复用同一个文件句柄，避免检查后换图。
+        using var input = File.OpenRead(path);
+        var info = Image.Identify(input);
+        if (info == null || info.Width <= 0 || info.Height <= 0 || (long)info.Width * info.Height > 8192L * 8192)
+            throw new InvalidDataException($"Unsupported image or input exceeds 64 Mi pixels: {path}");
+        input.Position = 0;
+        using var img = Image.Load<Rgb24>(input);
         var origW = img.Width;
         var origH = img.Height;
         var needsResize = origW != targetW || origH != targetH;
@@ -291,15 +299,21 @@ public sealed class ImageSourceProvider
             }
         });
 
-        lock (_sync)
+        if (output.LongLength <= MaxCacheBytes)
         {
-            _cache[cacheKey] = (output, origW, origH);
-            TouchCacheLocked(cacheKey);
-            while (_cacheOrder.Count > MaxCacheEntries && _cacheOrder.Last is not null)
+            lock (_sync)
             {
-                var evict = _cacheOrder.Last.Value;
-                _cacheOrder.RemoveLast();
-                _cache.Remove(evict);
+                if (_cache.TryGetValue(cacheKey, out var previous)) _cacheBytes -= previous.Bytes.LongLength;
+                _cache[cacheKey] = (output, origW, origH);
+                _cacheBytes += output.LongLength;
+                TouchCacheLocked(cacheKey);
+                while (_cacheOrder.Count > MaxCacheEntries || _cacheBytes > MaxCacheBytes)
+                {
+                    var evict = _cacheOrder.Last!.Value;
+                    _cacheOrder.RemoveLast();
+                    _cacheBytes -= _cache[evict].Bytes.LongLength;
+                    _cache.Remove(evict);
+                }
             }
         }
 

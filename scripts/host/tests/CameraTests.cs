@@ -5,6 +5,36 @@ using VirtualCameraHost;
 [TestClass]
 public class CameraTests
 {
+    [TestMethod, TestCategory("Performance")]
+    public void LargeRgbFramesEvictOldestAndPreservePixels()
+    {
+        using var log = new JsonLogger(null);
+        var provider = new ImageSourceProvider("cache", log);
+        var paths = Enumerable.Range(0, 3).Select(_ => Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid()}.bmp")).ToList();
+        try
+        {
+            using var image = new SixLabors.ImageSharp.Image<SixLabors.ImageSharp.PixelFormats.Rgb24>(64, 64,
+                new SixLabors.ImageSharp.PixelFormats.Rgb24(255, 0, 0));
+            foreach (var path in paths)
+            {
+                using var stream = File.Create(path);
+                image.Save(stream, new SixLabors.ImageSharp.Formats.Bmp.BmpEncoder());
+            }
+            provider.Configure(new ImageSourceConfig { Type = "files", Paths = paths }, false);
+            byte[] Next() => provider.GetNextFrame(4096, 4096, "RGB8Packed", 1, 1, false).Bytes;
+            var first = Next();
+            CollectionAssert.AreEqual(new byte[] { 255, 0, 0 }, first[..3]);
+            Next();
+            Next();
+            Assert.AreNotSame(first, Next());
+            Assert.AreEqual((byte)76, provider.GetNextFrame(64, 64, "Mono8", 1, 1, false).Bytes[0]);
+        }
+        finally
+        {
+            foreach (var path in paths) File.Delete(path);
+        }
+    }
+
     [TestMethod, TestCategory("Phase1")]
     public void DefaultsAndAlignment()
     {
